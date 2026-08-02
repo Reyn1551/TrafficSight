@@ -758,6 +758,9 @@ class CalibrationDashboard(QMainWindow):
         h_wld = max(ys) - min(ys)
         dst_w = int(w_wld * PPM_SCALE)
         dst_h = int(h_wld * PPM_SCALE)
+        if dst_w < 1 or dst_h < 1:
+            self._set_status("● Ukuran BEV terlalu kecil — rentang landmark terlalu sempit.", "err")
+            return
         calib_data = {
             "mode": "bebas",
             "calibrated": True,
