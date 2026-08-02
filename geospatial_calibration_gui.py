@@ -12,11 +12,13 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QPushButton, QLabel, QLineEdit,
                              QMessageBox, QFrame, QGroupBox, QFormLayout,
                              QDialog, QScrollArea, QFileDialog,
-                             QGridLayout)
+                             QGridLayout, QComboBox)
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap, QDoubleValidator
 
 import theme  # hanya untuk ikon Lucide & palet overlay (bukan QSS)
+import calib_math
+import math
 
 STREAM_URL = "http://cctvjss.jogjakota.go.id/atcs/ATCS_Lampu_Merah_SugengJeroni2.stream/playlist.m3u8"
 CALIB_FILE = "geospatial_calibration.json"
@@ -350,17 +352,25 @@ class CalibrationDashboard(QMainWindow):
         rl.addWidget(title)
         rl.addSpacing(4)
 
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Mode Kalibrasi"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Persegi Panjang (Lebar × Panjang)", "persegi")
+        self.mode_combo.addItem("Titik Bebas (Lat/Lon)", "bebas")
+        mode_row.addWidget(self.mode_combo, stretch=1)
+        rl.addLayout(mode_row)
+
         guide = QGroupBox("Langkah 2 — Ukur di Google Earth")
         gl = QVBoxLayout(guide)
         gl.setSpacing(8)
-        guide_text = QLabel(
+        self.guide_text = QLabel(
             "Penting: jangan gunakan tool Luas Area/Polygon. "
             "Gunakan tool penggaris (Measure → Jarak/Line):\n\n"
             "1. Garis searah sumbu X (kiri ke kanan jalan) = Lebar.\n"
             "2. Garis searah sumbu Y (atas ke bawah jalan) = Panjang.")
-        guide_text.setObjectName("Muted")
-        guide_text.setWordWrap(True)
-        gl.addWidget(guide_text)
+        self.guide_text.setObjectName("Muted")
+        self.guide_text.setWordWrap(True)
+        gl.addWidget(self.guide_text)
         btn_earth = QPushButton("Buka Google Earth")
         btn_earth.setObjectName("BtnPrimary")
         btn_earth.setIcon(theme.icon("earth", "#FFFFFF", 14))
@@ -368,8 +378,8 @@ class CalibrationDashboard(QMainWindow):
         gl.addWidget(btn_earth)
         rl.addWidget(guide)
 
-        form_group = QGroupBox("Langkah 3 — Jarak Asli (meter)")
-        form = QFormLayout(form_group)
+        self.form_group = QGroupBox("Langkah 3 — Jarak Asli (meter)")
+        form = QFormLayout(self.form_group)
         form.setVerticalSpacing(8)
 
         self.input_width = QLineEdit()
@@ -390,7 +400,33 @@ class CalibrationDashboard(QMainWindow):
         form.addRow(self.err_width)
         form.addRow(QLabel("Panjang Jalan (Titik 1 ke 4)"), self.input_length)
         form.addRow(self.err_length)
-        rl.addWidget(form_group)
+        rl.addWidget(self.form_group)
+
+        self.free_group = QGroupBox("Langkah 3 — Koordinat Dunia (Lat/Lon)")
+        fg = QGridLayout(self.free_group)
+        fg.setVerticalSpacing(8)
+        fg.addWidget(QLabel("Titik"), 0, 0)
+        fg.addWidget(QLabel("Latitude"), 0, 1)
+        fg.addWidget(QLabel("Longitude"), 0, 2)
+        self.lat_edits, self.lon_edits = [], []
+        for i in range(4):
+            lat_e = QLineEdit()
+            lat_e.setPlaceholderText("Contoh: -6.9123")
+            lat_e.setValidator(QDoubleValidator(-90.0, 90.0, 7, self))
+            lon_e = QLineEdit()
+            lon_e.setPlaceholderText("Contoh: 110.4001")
+            lon_e.setValidator(QDoubleValidator(-180.0, 180.0, 7, self))
+            fg.addWidget(QLabel(f"Titik {i + 1}"), i + 1, 0)
+            fg.addWidget(lat_e, i + 1, 1)
+            fg.addWidget(lon_e, i + 1, 2)
+            self.lat_edits.append(lat_e)
+            self.lon_edits.append(lon_e)
+        self.err_free = QLabel("")
+        self.err_free.setObjectName("ErrorLabel")
+        self.err_free.hide()
+        fg.addWidget(self.err_free, 5, 0, 1, 3)
+        self.free_group.hide()
+        rl.addWidget(self.free_group)
 
         # Estimasi live
         est = QFrame(); est.setObjectName("EstimateBox")
@@ -425,6 +461,7 @@ class CalibrationDashboard(QMainWindow):
         self.image_label.pointsChanged.connect(self.on_points_changed)
         self.input_width.textChanged.connect(self._update_estimate)
         self.input_length.textChanged.connect(self._update_estimate)
+        self.mode_combo.currentIndexChanged.connect(self._switch_mode)
 
         self.load_frame()
 
@@ -441,6 +478,36 @@ class CalibrationDashboard(QMainWindow):
         self.lbl_status.setText(text)
         self.lbl_status.style().unpolish(self.lbl_status)
         self.lbl_status.style().polish(self.lbl_status)
+
+    def _switch_mode(self):
+        is_free = self.mode_combo.currentData() == "bebas"
+        self.form_group.setVisible(not is_free)
+        self.free_group.setVisible(is_free)
+        if is_free:
+            self.guide_text.setText(
+                "Penting: pilih 4 landmark yang jelas terlihat di CCTV dan di "
+                "Google Earth (tiang, pohon, sudut zebra cross, penutup got). "
+                "Pastikan tidak ada 3 titik segaris.\n\n"
+                "Di Google Earth: klik kanan tiap landmark → salin koordinat. "
+                "Isi sesuai urutan titik. Titik 1 menjadi titik acuan (origin).")
+        else:
+            self.guide_text.setText(
+                "Penting: jangan gunakan tool Luas Area/Polygon. "
+                "Gunakan tool penggaris (Measure → Jarak/Line):\n\n"
+                "1. Garis searah sumbu X (kiri ke kanan jalan) = Lebar.\n"
+                "2. Garis searah sumbu Y (atas ke bawah jalan) = Panjang.")
+        self._update_estimate()
+
+    def _clear_free_errors(self):
+        self.err_free.hide()
+        for e in self.lat_edits + self.lon_edits:
+            e.setStyleSheet("")
+
+    def _mark_free_error(self, text, edits):
+        self.err_free.setText(text)
+        self.err_free.show()
+        for e in edits:
+            e.setStyleSheet("border: 1px solid #DC2626;")
 
     def load_frame(self):
         self._set_status("● Mengakses server CCTV…", "warn")
