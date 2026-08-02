@@ -19,10 +19,18 @@ def latlon_to_meters(lat, lon, lat0, lon0):
     return dx, dy
 
 
-def collinear(a, b, c, eps=1e-6):
-    """True jika 3 titik segaris (cross product ≈ 0)."""
+def collinear(a, b, c, eps=1e-2):
+    """True jika 3 titik praktis segaris: deviasi < eps × span.
+
+    Cross dinormalisasi terhadap |ab|·|ac| sehingga threshold relatif
+    terhadap skala koordinat (tahan noise pengukuran Google Earth).
+    """
     (ax, ay), (bx, by), (cx, cy) = a, b, c
-    return abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) < eps
+    cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    denom = math.hypot(bx - ax, by - ay) * math.hypot(cx - ax, cy - ay)
+    if denom < 1e-12:
+        return True
+    return abs(cross) / denom < eps
 
 
 def collinear_index(points):

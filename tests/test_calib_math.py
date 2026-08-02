@@ -38,6 +38,14 @@ def test_collinear_index_none():
     pts = [(0, 0), (10, 0), (10, 10), (0, 10)]
     assert calib_math.collinear_index(pts) is None
 
+def test_collinear_near_world():
+    # Landmark nyaris segaris (noise Google Earth ~0.1 m pada span 10 m)
+    assert calib_math.collinear((0.0, 0.0), (10.0, 0.1), (20.0, 0.25))
+
+def test_collinear_not_near_world():
+    # Deviasi nyata 1 m pada span 20 m → bukan segaris
+    assert not calib_math.collinear((0.0, 0.0), (20.0, 0.0), (40.0, 1.0))
+
 def test_quad_area():
     assert abs(calib_math.quad_area([(0, 0), (2, 0), (2, 2), (0, 2)]) - 4.0) < 1e-9
 

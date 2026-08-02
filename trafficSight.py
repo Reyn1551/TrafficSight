@@ -331,14 +331,20 @@ class SpeedEstimator:
             try:
                 with open(calib_file) as f:
                     self.calibration_data = json.load(f)
-                # ── Hitung ppm secara dinamis dari data kalibrasi ──
-                w_res  = self.calibration_data["warped_resolution"]["width"]
-                h_res  = self.calibration_data["warped_resolution"]["height"]
-                w_real = self.calibration_data["real_world_m"]["width"]
-                l_real = self.calibration_data["real_world_m"]["length"]
-                self.calibration_data["ppm_x"] = w_res / w_real
-                self.calibration_data["ppm_y"] = h_res / l_real
-                write_log(f"Kalibrasi geospasial dimuat. ppm_x={self.calibration_data['ppm_x']:.2f} ppm_y={self.calibration_data['ppm_y']:.2f}")
+                if self.calibration_data.get("mode") == "bebas":
+                    # Homografi mode bebas langsung menghasilkan meter dunia:
+                    # transformasi tidak perlu dibagi ppm.
+                    self.calibration_data["ppm_x"] = 1.0
+                    self.calibration_data["ppm_y"] = 1.0
+                    write_log("Kalibrasi geospasial (mode bebas) dimuat — homografi dalam meter.")
+                else:
+                    w_res  = self.calibration_data["warped_resolution"]["width"]
+                    h_res  = self.calibration_data["warped_resolution"]["height"]
+                    w_real = self.calibration_data["real_world_m"]["width"]
+                    l_real = self.calibration_data["real_world_m"]["length"]
+                    self.calibration_data["ppm_x"] = w_res / w_real
+                    self.calibration_data["ppm_y"] = h_res / l_real
+                    write_log(f"Kalibrasi geospasial dimuat. ppm_x={self.calibration_data['ppm_x']:.2f} ppm_y={self.calibration_data['ppm_y']:.2f}")
             except Exception as e:
                 write_log(f"Gagal memuat kalibrasi: {e}")
         else:
