@@ -661,11 +661,16 @@ class CalibrationDashboard(QMainWindow):
         self._set_status("● Siap dihitung — klik tombol di bawah.", "ok")
 
     def calculate_homography(self):
+        self._clear_free_errors()
         self.err_width.hide()
         self.err_length.hide()
 
         if not self._valid_points():
             self._set_status("● Titik tidak valid — pastikan 4 titik tidak menyilang.", "err")
+            return
+
+        if self.mode_combo.currentData() == "bebas":
+            self._save_free_homography()
             return
 
         rw = _to_float(self.input_width.text())
@@ -703,6 +708,7 @@ class CalibrationDashboard(QMainWindow):
 
         M = cv2.getPerspectiveTransform(pts_src, pts_dst)
         calib_data = {
+            "mode": "persegi",
             "calibrated": True,
             "points_cctv": self.image_label.points,
             "real_world_m": {"width": rw, "length": rh},
@@ -710,6 +716,57 @@ class CalibrationDashboard(QMainWindow):
             "transform_matrix": M.tolist(),
             "ppm_x": dst_w / rw,
             "ppm_y": dst_h / rh,
+        }
+
+        with open(CALIB_FILE, "w") as f:
+            json.dump(calib_data, f, indent=4)
+
+        warped = cv2.warpPerspective(self.image_label.original_image, M, (dst_w, dst_h))
+        self._set_status(f"● Kalibrasi tersimpan: {CALIB_FILE}", "ok")
+        BeVPreviewDialog(warped, self).exec()
+
+    def _save_free_homography(self):
+        pts = self.image_label.points
+        latlon = self._read_latlon_inputs()
+        world = self._world_points_free()
+        if latlon is None or world is None:
+            self._set_status("● Periksa kembali koordinat Lat/Lon yang diisi.", "err")
+            return
+        col = calib_math.collinear_index(pts) or calib_math.collinear_index(world)
+        if col is not None:
+            self._set_status("● Ada 3 titik segaris — geser titik atau pilih landmark lain.", "err")
+            return
+
+        if os.path.exists(CALIB_FILE):
+            reply = QMessageBox.question(
+                self, "Ganti Kalibrasi",
+                "File kalibrasi yang tersimpan akan diganti.\nLanjutkan?")
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            M = cv2.getPerspectiveTransform(
+                np.array(pts, dtype=np.float32),
+                np.array(world, dtype=np.float32))
+        except cv2.error:
+            self._set_status("● Homografi degenerate — pilih landmark lain.", "err")
+            return
+
+        xs = [p[0] for p in world]
+        ys = [p[1] for p in world]
+        w_wld = max(xs) - min(xs)
+        h_wld = max(ys) - min(ys)
+        dst_w = int(w_wld * PPM_SCALE)
+        dst_h = int(h_wld * PPM_SCALE)
+        calib_data = {
+            "mode": "bebas",
+            "calibrated": True,
+            "points_cctv": pts,
+            "real_world_m": {"points": latlon},
+            "warped_resolution": {"width": dst_w, "height": dst_h},
+            "transform_matrix": M.tolist(),
+            "ppm_x": dst_w / w_wld,
+            "ppm_y": dst_h / h_wld,
         }
 
         with open(CALIB_FILE, "w") as f:
