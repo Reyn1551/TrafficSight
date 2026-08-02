@@ -552,34 +552,103 @@ class CalibrationDashboard(QMainWindow):
         pts = self.image_label.points
         if len(pts) != 4:
             return False
-        area = 0.0
+        return calib_math.quad_area(pts) > 1.0
+
+    def _set_est_dash(self):
+        self.est_ppm_x.setText("--")
+        self.est_ppm_y.setText("--")
+        self.est_area.setText("--")
+        self.est_res.setText("--")
+
+    def _read_latlon_inputs(self):
+        """Baca 8 input → list (lat, lon) atau None (ada input salah)."""
+        latlon = []
         for i in range(4):
-            x1, y1 = pts[i]
-            x2, y2 = pts[(i + 1) % 4]
-            area += x1 * y2 - x2 * y1
-        return abs(area / 2.0) > 1.0
+            lat = _to_float(self.lat_edits[i].text())
+            lon = _to_float(self.lon_edits[i].text())
+            if lat is None or lon is None:
+                return None
+            if not calib_math.validate_latlon(lat, lon):
+                self._mark_free_error(
+                    f"Titik {i + 1}: lat/lon di luar rentang valid.",
+                    (self.lat_edits[i], self.lon_edits[i]))
+                return None
+            latlon.append((lat, lon))
+        return latlon
+
+    def _world_points_free(self):
+        """Titik dunia dalam meter, relatif ke titik 1 (origin)."""
+        latlon = self._read_latlon_inputs()
+        if latlon is None:
+            return None
+        lat0, lon0 = latlon[0]
+        return [calib_math.latlon_to_meters(lat, lon, lat0, lon0)
+                for lat, lon in latlon]
+
+    def _update_estimate_free(self):
+        pts = self.image_label.points
+        self._clear_free_errors()
+        world = self._world_points_free()
+        if world is None:
+            self._set_est_dash()
+            self._set_status("● 4 titik terkunci — isi Lat/Lon keempat landmark.", "warn")
+            return
+
+        col = calib_math.collinear_index(pts)
+        if col is not None:
+            self._set_est_dash()
+            self._set_status(f"● Titik {col[0] + 1}, {col[1] + 1}, {col[2] + 1} "
+                             f"segaris di gambar.", "err")
+            return
+        col = calib_math.collinear_index(world)
+        if col is not None:
+            self._set_est_dash()
+            self._set_status(f"● Titik {col[0] + 1}, {col[1] + 1}, {col[2] + 1} "
+                             f"segaris di dunia.", "err")
+            return
+
+        d_img_x = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+        d_wld_x = math.hypot(world[1][0] - world[0][0], world[1][1] - world[0][1])
+        d_img_y = math.hypot(pts[3][0] - pts[0][0], pts[3][1] - pts[0][1])
+        d_wld_y = math.hypot(world[3][0] - world[0][0], world[3][1] - world[0][1])
+        if d_wld_x < 1e-9 or d_wld_y < 1e-9:
+            self._set_est_dash()
+            self._set_status("● Jarak dunia antar landmark terlalu kecil.", "err")
+            return
+
+        ppm_x = d_img_x / d_wld_x
+        ppm_y = d_img_y / d_wld_y
+        area = calib_math.quad_area(world)
+        xs = [p[0] for p in world]
+        ys = [p[1] for p in world]
+        dst_w = int((max(xs) - min(xs)) * PPM_SCALE)
+        dst_h = int((max(ys) - min(ys)) * PPM_SCALE)
+        self.est_ppm_x.setText(f"{ppm_x:.2f}")
+        self.est_ppm_y.setText(f"{ppm_y:.2f}")
+        self.est_area.setText(f"{area:.1f} m²")
+        self.est_res.setText(f"{dst_w} × {dst_h} px")
+        self._set_status("● Siap dihitung — klik tombol di bawah.", "ok")
 
     def _update_estimate(self):
         pts = self.image_label.points
-        rw = _to_float(self.input_width.text())
-        rh = _to_float(self.input_length.text())
 
         if not self._valid_points():
-            self.est_ppm_x.setText("--")
-            self.est_ppm_y.setText("--")
-            self.est_area.setText("--")
-            self.est_res.setText("--")
+            self._set_est_dash()
             if not pts:
                 self._set_status("● Menunggu gambar CCTV…", "warn")
             else:
                 self._set_status(f"● {len(pts)}/4 titik — tarik titik berikutnya.", "warn")
             return
 
+        if self.mode_combo.currentData() == "bebas":
+            self._update_estimate_free()
+            return
+
+        rw = _to_float(self.input_width.text())
+        rh = _to_float(self.input_length.text())
+
         if rw is None or rh is None:
-            self.est_ppm_x.setText("--")
-            self.est_ppm_y.setText("--")
-            self.est_area.setText("--")
-            self.est_res.setText("--")
+            self._set_est_dash()
             self._set_status("● 4 titik terkunci — masukkan jarak asli.", "warn")
             return
 
