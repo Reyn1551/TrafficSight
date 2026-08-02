@@ -1,0 +1,46 @@
+# -*- coding: utf-8 -*-
+# TrafficSight — Fungsi murni kalibrasi geospasial (tanpa Qt/cv2).
+import math
+
+# Aproksimasi equirectangular (WGS84) — akurat untuk skala kota.
+M_PER_DEG_LAT = 110540.0
+M_PER_DEG_LON_EQUATOR = 111320.0
+
+
+def validate_latlon(lat, lon):
+    """Rentang valid WGS84."""
+    return -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+
+
+def latlon_to_meters(lat, lon, lat0, lon0):
+    """lat/lon (derajat) → meter lokal relatif titik origin (lat0, lon0)."""
+    dx = (lon - lon0) * M_PER_DEG_LON_EQUATOR * math.cos(math.radians(lat0))
+    dy = (lat - lat0) * M_PER_DEG_LAT
+    return dx, dy
+
+
+def collinear(a, b, c, eps=1e-6):
+    """True jika 3 titik segaris (cross product ≈ 0)."""
+    (ax, ay), (bx, by), (cx, cy) = a, b, c
+    return abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) < eps
+
+
+def collinear_index(points):
+    """Indeks triple segaris pertama berurutan (i, i+1, i+2) atau None."""
+    n = len(points)
+    for i in range(n):
+        j, k = (i + 1) % n, (i + 2) % n
+        if collinear(points[i], points[j], points[k]):
+            return (i, j, k)
+    return None
+
+
+def quad_area(points):
+    """Luas segiempat (shoelace) nilai absolut."""
+    s = 0.0
+    n = len(points)
+    for i in range(n):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % n]
+        s += x1 * y2 - x2 * y1
+    return abs(s) / 2.0
