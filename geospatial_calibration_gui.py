@@ -464,6 +464,7 @@ class CalibrationDashboard(QMainWindow):
         self.mode_combo.currentIndexChanged.connect(self._switch_mode)
 
         self.load_frame()
+        self.load_existing_calibration()
 
     def _est_cell(self, grid, row, col, label_text):
         cell = QVBoxLayout(); cell.setSpacing(2)
@@ -544,6 +545,39 @@ class CalibrationDashboard(QMainWindow):
 
     def reset_points(self):
         self.image_label.clear()
+
+    def load_existing_calibration(self):
+        if not os.path.exists(CALIB_FILE):
+            return
+        try:
+            with open(CALIB_FILE) as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict) or not data.get("calibrated"):
+            return
+
+        pts = data.get("points_cctv")
+        if (isinstance(pts, list) and len(pts) == 4
+                and self.image_label.original_image is not None):
+            self.image_label.points = [(int(x), int(y)) for x, y in pts]
+            self.image_label.update_view()
+            self.image_label.pointsChanged.emit(self.image_label.points)
+
+        rw = data.get("real_world_m") or {}
+        if data.get("mode") == "bebas":
+            raw = rw.get("points")
+            if isinstance(raw, list) and len(raw) == 4:
+                self.mode_combo.setCurrentIndex(1)  # bebas
+                for i, (lat, lon) in enumerate(raw):
+                    self.lat_edits[i].setText(f"{lat:.7f}")
+                    self.lon_edits[i].setText(f"{lon:.7f}")
+        else:
+            if rw.get("width") is not None:
+                self.input_width.setText(str(rw["width"]))
+            if rw.get("length") is not None:
+                self.input_length.setText(str(rw["length"]))
+        self._update_estimate()
 
     def on_points_changed(self, points):
         self._update_estimate()
