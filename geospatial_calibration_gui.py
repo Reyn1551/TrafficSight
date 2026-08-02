@@ -1,18 +1,105 @@
+# -*- coding: utf-8 -*-
+# TrafficSight — Kalibrasi Geospasial
+# Tool terpisah: tema light khusus, palet overlay sama dengan main window.
 import sys
-import cv2
-import numpy as np
+import os
 import json
 import webbrowser
-import os
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
-                             QHBoxLayout, QPushButton, QLabel, QLineEdit, 
-                             QMessageBox, QFrame, QGroupBox, QFormLayout)
-from PyQt6.QtCore import Qt, pyqtSignal, QPoint
-from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont
+
+import cv2
+import numpy as np
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+                             QHBoxLayout, QPushButton, QLabel, QLineEdit,
+                             QMessageBox, QFrame, QGroupBox, QFormLayout,
+                             QDialog, QScrollArea, QFileDialog,
+                             QGridLayout)
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QImage, QPixmap, QDoubleValidator
+
+import theme  # hanya untuk ikon Lucide & palet overlay (bukan QSS)
 
 STREAM_URL = "http://cctvjss.jogjakota.go.id/atcs/ATCS_Lampu_Merah_SugengJeroni2.stream/playlist.m3u8"
+CALIB_FILE = "geospatial_calibration.json"
+PPM_SCALE = 50  # resolusi bird's eye: 50 piksel = 1 meter
+
+# ── Tema light khusus kalibrasi (slate + aksen amber) ──────────
+CALIB_QSS = """
+QMainWindow, QWidget, QDialog {
+    background: #F5F6F8;
+    color: #1C2128;
+    font-family: "Segoe UI", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", sans-serif;
+    font-size: 13px;
+}
+QLabel { color: #1C2128; }
+QLabel#PageTitle { font-size: 16px; font-weight: 700; }
+QLabel#StepTitle { font-size: 13px; font-weight: 600; }
+QLabel#Muted { color: #4E5868; font-size: 12px; }
+QLabel#Hint { color: #8590A0; font-size: 11px; }
+QLabel#ErrorLabel { color: #DC2626; font-size: 11px; }
+QLabel#CalibStatus { font-weight: 600; font-size: 12px; }
+QLabel#CalibStatus[state="ok"] { color: #059669; }
+QLabel#CalibStatus[state="warn"] { color: #D97706; }
+QLabel#CalibStatus[state="err"] { color: #DC2626; }
+QLabel#EstimateTitle {
+    color: #4E5868; font-size: 10px; font-weight: 600;
+}
+QLabel#EstimateValue {
+    color: #1C2128; font-size: 15px; font-weight: 700;
+    font-family: "JetBrains Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace;
+}
+QFrame#VideoFrame { background: #000000; border: 1px solid #DDE2E9; border-radius: 10px; }
+QFrame#Panel { background: #FFFFFF; border: 1px solid #DDE2E9; border-radius: 12px; }
+QFrame#EstimateBox { background: #EDEFF3; border: 1px solid #DDE2E9; border-radius: 8px; }
+QGroupBox {
+    background: #FFFFFF;
+    border: 1px solid #DDE2E9;
+    border-radius: 8px;
+    margin-top: 10px;
+    font-weight: 600;
+    color: #1C2128;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+}
+QPushButton {
+    background: #FFFFFF;
+    color: #1C2128;
+    border: 1px solid #DDE2E9;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-weight: 600;
+}
+QPushButton:hover { background: #EDEFF3; border-color: #C6CED9; }
+QPushButton:pressed { background: #E5E9EF; }
+QPushButton:disabled { color: #8590A0; background: #F5F6F8; border-color: #DDE2E9; }
+QPushButton#BtnPrimary { background: #B45309; color: #FFFFFF; border: none; }
+QPushButton#BtnPrimary:hover { background: #92400E; }
+QPushButton#BtnPrimary:pressed { background: #78350F; }
+QPushButton#BtnNeutral { background: #EDEFF3; border-color: #DDE2E9; }
+QPushButton#BtnNeutral:hover { background: #E5E9EF; }
+QLineEdit {
+    background: #FFFFFF;
+    border: 1px solid #DDE2E9;
+    border-radius: 6px;
+    padding: 6px 8px;
+}
+QLineEdit:focus { border: 2px solid #B45309; }
+QScrollArea { border: none; }
+QScrollArea#PreviewScroll { background: #101418; border-radius: 8px; }
+"""
+
+
+def _to_float(text):
+    try:
+        return float(text.strip().replace(',', '.'))
+    except ValueError:
+        return None
+
 
 class ImageLabel(QLabel):
+    """Layar CCTV dengan 4 titik kalibrasi yang bisa ditarik."""
     pointsChanged = pyqtSignal(list)
 
     def __init__(self, parent=None):
@@ -23,41 +110,39 @@ class ImageLabel(QLabel):
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMinimumSize(400, 300)
         self.dragging_idx = -1
-        self.drag_threshold = 15 # radius in pixels to grab a point
+        self.drag_threshold = 15
 
     def set_cv_image(self, cv_img):
         self.original_image = cv_img.copy()
         h, w = cv_img.shape[:2]
-        
-        # Initialize default rectangle in the center if no points
+
         if not self.points:
             cx, cy = w // 2, h // 2
             qw, qh = w // 4, h // 4
             self.points = [
-                (cx - qw, cy - qh), # Top-Left
-                (cx + qw, cy - qh), # Top-Right
-                (cx + qw, cy + qh), # Bottom-Right
-                (cx - qw, cy + qh)  # Bottom-Left
+                (cx - qw, cy - qh),  # Titik 1 (kiri-atas)
+                (cx + qw, cy - qh),  # Titik 2 (kanan-atas)
+                (cx + qw, cy + qh),  # Titik 3 (kanan-bawah)
+                (cx - qw, cy + qh),  # Titik 4 (kiri-bawah)
             ]
         self.update_view()
         self.pointsChanged.emit(self.points)
 
     def _get_pixel_mapping(self, click_x, click_y):
-        """Convert relative widget click coordinates to original image coordinates."""
         if not self.pixmap() or self.original_image is None:
             return None
-            
+
         label_w = self.width()
         label_h = self.height()
         pixmap_w = self.pixmap().width()
         pixmap_h = self.pixmap().height()
-        
+
         x_offset = (label_w - pixmap_w) // 2
         y_offset = (label_h - pixmap_h) // 2
-        
+
         adj_x = click_x - x_offset
         adj_y = click_y - y_offset
-        
+
         if 0 <= adj_x <= pixmap_w and 0 <= adj_y <= pixmap_h:
             orig_h, orig_w = self.original_image.shape[:2]
             real_x = int((adj_x / pixmap_w) * orig_w)
@@ -66,84 +151,77 @@ class ImageLabel(QLabel):
         return None
 
     def update_view(self):
-        if self.original_image is None: return
-        
+        if self.original_image is None:
+            return
+
         display_img = self.original_image.copy()
-        
-        # Draw translucent polygon overlay
+        ol = theme.OVERLAY
+
         if len(self.points) == 4:
             pts = np.array(self.points, np.int32).reshape((-1, 1, 2))
-            
-            # Create overlay for alpha blending
+
             overlay = display_img.copy()
-            cv2.fillPoly(overlay, [pts], (0, 255, 255))
-            cv2.addWeighted(overlay, 0.3, display_img, 0.7, 0, display_img)
-            
-            # Draw boundary lines
-            cv2.polylines(display_img, [pts], True, (255, 255, 0), 2)
-            
-        # Draw draggable points
+            cv2.fillPoly(overlay, [pts], ol["line"])
+            cv2.addWeighted(overlay, 0.30, display_img, 0.70, 0, display_img)
+            cv2.polylines(display_img, [pts], True, ol["line"], 2)
+
         for i, pt in enumerate(self.points):
-            color = (0, 0, 255) if i == self.dragging_idx else (0, 255, 0)
-            radius = 8 if i == self.dragging_idx else 6
+            active = i == self.dragging_idx
+            color = ol["handle"] if not active else ol["line"]
+            radius = 9 if active else 6
             cv2.circle(display_img, pt, radius, color, -1)
-            cv2.circle(display_img, pt, radius, (255, 255, 255), 1)
-            cv2.putText(display_img, str(i+1), (pt[0]+10, pt[1]-10), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-            
-        # Convert to QPixmap
+            cv2.circle(display_img, pt, radius, ol["label_text"], 1)
+            theme.put_text(display_img, str(i + 1), (pt[0] + 10, pt[1] - 10),
+                           ol["label_text"], 0.7, 2)
+
         h, w, ch = display_img.shape
-        bytes_per_line = ch * w
-        display_img_rgb = cv2.cvtColor(display_img, cv2.COLOR_BGR2RGB)
-        qimg = QImage(display_img_rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
-        pixmap = QPixmap.fromImage(qimg)
-        
-        scaled_pixmap = pixmap.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        self.setPixmap(scaled_pixmap)
+        rgb = cv2.cvtColor(display_img, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(qimg).scaled(
+            self.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        self.setPixmap(pixmap)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            real_pos = self._get_pixel_mapping(event.pos().x(), event.pos().y())
-            if real_pos:
-                rx, ry = real_pos
-                # Find closest point
-                min_dist = float('inf')
-                closest_idx = -1
-                
-                for i, (px, py) in enumerate(self.points):
-                    dist = np.sqrt((rx - px)**2 + (ry - py)**2)
-                    if dist < min_dist:
-                        min_dist = dist
-                        closest_idx = i
-                        
-                # Check against threshold but scaled for high-res images
-                orig_h = self.original_image.shape[0] if self.original_image is not None else 1080
-                scaled_threshold = self.drag_threshold * (orig_h / min(self.height(), 1)) 
-                
-                # Make grabbing easier
-                if min_dist < max(scaled_threshold, 150): 
-                    self.dragging_idx = closest_idx
-                    self.update_view()
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        real_pos = self._get_pixel_mapping(event.pos().x(), event.pos().y())
+        if not real_pos:
+            return
+        rx, ry = real_pos
+
+        min_dist = float('inf')
+        closest_idx = -1
+        for i, (px, py) in enumerate(self.points):
+            dist = np.hypot(rx - px, ry - py)
+            if dist < min_dist:
+                min_dist = dist
+                closest_idx = i
+
+        orig_h = self.original_image.shape[0]
+        scaled_threshold = max(self.drag_threshold * (orig_h / max(self.height(), 1)), 150)
+        if min_dist < scaled_threshold:
+            self.dragging_idx = closest_idx
+            self.update_view()
 
     def mouseMoveEvent(self, event):
-        if self.dragging_idx != -1:
-            real_pos = self._get_pixel_mapping(event.pos().x(), event.pos().y())
-            if real_pos:
-                rx, ry = real_pos
-                # Ensure it stays within bounds
-                h, w = self.original_image.shape[:2]
-                rx = max(0, min(w - 1, rx))
-                ry = max(0, min(h - 1, ry))
-                
-                self.points[self.dragging_idx] = (rx, ry)
-                self.update_view()
+        if self.dragging_idx == -1:
+            return
+        real_pos = self._get_pixel_mapping(event.pos().x(), event.pos().y())
+        if not real_pos:
+            return
+        rx, ry = real_pos
+        h, w = self.original_image.shape[:2]
+        rx = max(0, min(w - 1, rx))
+        ry = max(0, min(h - 1, ry))
+        self.points[self.dragging_idx] = (rx, ry)
+        self.update_view()
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            if self.dragging_idx != -1:
-                self.dragging_idx = -1
-                self.update_view()
-                self.pointsChanged.emit(self.points)
+        if event.button() == Qt.MouseButton.LeftButton and self.dragging_idx != -1:
+            self.dragging_idx = -1
+            self.update_view()
+            self.pointsChanged.emit(self.points)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -158,208 +236,360 @@ class ImageLabel(QLabel):
                 (cx - qw, cy - qh),
                 (cx + qw, cy - qh),
                 (cx + qw, cy + qh),
-                (cx - qw, cy + qh)
+                (cx - qw, cy + qh),
             ]
         self.update_view()
         self.pointsChanged.emit(self.points)
 
+
+class BeVPreviewDialog(QDialog):
+    """Pratinjau hasil transformasi bird's-eye view (non-blocking)."""
+
+    def __init__(self, warped, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Pratinjau Bird's-Eye View")
+        self.resize(780, 580)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        title = QLabel("Hasil Transformasi Bird's-Eye View")
+        title.setObjectName("PageTitle")
+        layout.addWidget(title)
+
+        info = QLabel(f"Skala {PPM_SCALE} px/m · {warped.shape[1]} × {warped.shape[0]} px")
+        info.setObjectName("Muted")
+        layout.addWidget(info)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("PreviewScroll")
+        scroll.setWidgetResizable(True)
+        canvas = QLabel()
+        canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        scroll.setWidget(canvas)
+
+        h, w, ch = warped.shape
+        rgb = cv2.cvtColor(warped, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(qimg).scaledToWidth(740,
+            Qt.TransformationMode.SmoothTransformation)
+        canvas.setPixmap(pixmap)
+        layout.addWidget(scroll, stretch=1)
+
+        btn_close = QPushButton("Tutup")
+        btn_close.setObjectName("BtnNeutral")
+        btn_close.setFixedWidth(110)
+        btn_close.clicked.connect(self.accept)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(btn_close)
+        layout.addLayout(row)
+
+
 class CalibrationDashboard(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("🚀 Dashboard Kalibrasi CCTV & Google Earth")
-        self.resize(1100, 700)
-        self.setStyleSheet("background-color: #f0f2f5;")
-        
+        self.setWindowTitle("Kalibrasi Geospasial — TrafficSight")
+        self.resize(1150, 720)
+        self.setStyleSheet(CALIB_QSS)
+
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
         main_layout = QHBoxLayout(main_widget)
-        
-        # ================= KIRI - LAYAR CCTV =================
-        left_panel = QFrame()
-        left_layout = QVBoxLayout(left_panel)
+        main_layout.setContentsMargins(14, 14, 14, 14)
+        main_layout.setSpacing(14)
+
+        # ── KIRI: layar CCTV ──
+        left_panel = QVBoxLayout()
+        left_panel.setSpacing(10)
+
+        step1 = QLabel("Langkah 1 — Area Kalibrasi")
+        step1.setObjectName("StepTitle")
+        hint1 = QLabel("Tarik ke-4 titik untuk membentuk area persegi panjang searah ruas jalan. "
+                       "Titik 1 ke 2 = lebar, titik 1 ke 4 = panjang.")
+        hint1.setObjectName("Hint")
+        hint1.setWordWrap(True)
+        left_panel.addWidget(step1)
+        left_panel.addWidget(hint1)
+
+        vf = QFrame(); vf.setObjectName("VideoFrame")
+        vl = QVBoxLayout(vf); vl.setContentsMargins(0, 0, 0, 0)
         self.image_label = ImageLabel()
-        self.image_label.setStyleSheet("background-color: #000; border: 2px solid #bdc3c7; border-radius: 5px;")
-        
-        step1_title = QLabel("<b>Langkah 1: Sesuaikan Area Kalibrasi (Lengan Jalan)</b><br><i>Tarik (Drag) ke-4 titik merah untuk membentuk area persegi panjang searah ruas jalan.</i>")
-        step1_title.setStyleSheet("font-size: 14px; color: #2c3e50;")
-        
-        left_layout.addWidget(step1_title)
-        left_layout.addWidget(self.image_label, stretch=1)
-        
-        btn_reset = QPushButton("Reset Posisi Titik")
-        btn_reset.clicked.connect(self.image_label.clear)
-        btn_reset.setStyleSheet("padding: 10px; background-color: #e74c3c; color: white; font-weight: bold; font-size: 13px; border-radius: 4px;")
-        left_layout.addWidget(btn_reset)
-        
-        main_layout.addWidget(left_panel, stretch=6)
-        
-        # ================= KANAN - KONTROL KALIBRASI =================
-        right_panel = QFrame()
+        vl.addWidget(self.image_label)
+        left_panel.addWidget(vf, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_reset = QPushButton("Reset Titik")
+        self.btn_reset.setObjectName("BtnNeutral")
+        self.btn_reset.setIcon(theme.icon("rotate-ccw", "#4E5868", 14))
+        self.btn_reset.clicked.connect(self.reset_points)
+
+        self.btn_local = QPushButton("Muat Gambar Lokal")
+        self.btn_local.setObjectName("BtnNeutral")
+        self.btn_local.setIcon(theme.icon("image", "#4E5868", 14))
+        self.btn_local.clicked.connect(self.load_local_image)
+
+        btn_row.addWidget(self.btn_reset)
+        btn_row.addWidget(self.btn_local)
+        btn_row.addStretch()
+        left_panel.addLayout(btn_row)
+
+        main_layout.addLayout(left_panel, stretch=6)
+
+        # ── KANAN: kontrol kalibrasi ──
+        right_panel = QFrame(); right_panel.setObjectName("Panel")
         right_panel.setMinimumWidth(400)
-        right_panel.setStyleSheet("background-color: white; border-radius: 10px; padding: 15px; border: 1px solid #dcdde1;")
-        right_layout = QVBoxLayout(right_panel)
-        right_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        
-        title = QLabel("Menu Kalibrasi Lanjutan")
-        title.setStyleSheet("font-size: 18px; font-weight: bold; color: #2c3e50; border: none;")
-        right_layout.addWidget(title)
-        right_layout.addSpacing(15)
-        
-        # --- LANGKAH 2: Buka Earth ---
-        guide_group = QGroupBox("Langkah 2: Ukur di Google Earth")
-        guide_group.setStyleSheet("font-weight: bold; font-size: 14px; color: #34495e;")
-        guide_layout = QVBoxLayout(guide_group)
-        
+        rl = QVBoxLayout(right_panel)
+        rl.setContentsMargins(18, 16, 18, 16)
+        rl.setSpacing(12)
+
+        title = QLabel("Kalibrasi Geospasial")
+        title.setObjectName("PageTitle")
+        rl.addWidget(title)
+        rl.addSpacing(4)
+
+        guide = QGroupBox("Langkah 2 — Ukur di Google Earth")
+        gl = QVBoxLayout(guide)
+        gl.setSpacing(8)
         guide_text = QLabel(
-            "<b>PENTING! Jangan gunakan tool 'Luas Area/Polygon'.</b><br><br>"
-            "Gunakan tool berlambang penggaris (Measure -> Jarak/Line):<br><br>"
-            "1. Tarik garis searah sumbu X (kiri ke kanan jalan) = <b>Lebar</b>.<br>"
-            "2. Tarik garis searah sumbu Y (atas ke bawah jalan) = <b>Panjang</b>."
-        )
+            "Penting: jangan gunakan tool Luas Area/Polygon. "
+            "Gunakan tool penggaris (Measure → Jarak/Line):\n\n"
+            "1. Garis searah sumbu X (kiri ke kanan jalan) = Lebar.\n"
+            "2. Garis searah sumbu Y (atas ke bawah jalan) = Panjang.")
+        guide_text.setObjectName("Muted")
         guide_text.setWordWrap(True)
-        guide_text.setStyleSheet("font-weight: normal; font-size: 13px; color: #555; border: none;")
-        guide_layout.addWidget(guide_text)
-        
-        btn_earth = QPushButton("🌍 Buka Google Earth Web")
-        btn_earth.setStyleSheet("padding: 12px; background-color: #3498db; color: white; font-weight: bold; font-size: 14px; border-radius: 4px;")
+        gl.addWidget(guide_text)
+        btn_earth = QPushButton("Buka Google Earth")
+        btn_earth.setObjectName("BtnPrimary")
+        btn_earth.setIcon(theme.icon("earth", "#FFFFFF", 14))
         btn_earth.clicked.connect(lambda: webbrowser.open("https://earth.google.com/web/"))
-        guide_layout.addWidget(btn_earth)
-        
-        right_layout.addWidget(guide_group)
-        right_layout.addSpacing(15)
-        
-        # --- LANGKAH 3: Input ---
-        input_group = QGroupBox("Langkah 3: Masukkan Jarak Asli")
-        input_group.setStyleSheet("font-weight: bold; font-size: 14px; color: #34495e;")
-        form_layout = QFormLayout(input_group)
-        
+        gl.addWidget(btn_earth)
+        rl.addWidget(guide)
+
+        form_group = QGroupBox("Langkah 3 — Jarak Asli (meter)")
+        form = QFormLayout(form_group)
+        form.setVerticalSpacing(8)
+
         self.input_width = QLineEdit()
         self.input_width.setPlaceholderText("Contoh: 6.5")
-        self.input_width.setStyleSheet("padding: 8px; font-weight: normal; font-size: 13px; border: 1px solid #ccc; border-radius: 4px; background: white;")
-        
+        self.input_width.setValidator(QDoubleValidator(0.1, 100000.0, 3, self))
+        self.err_width = QLabel("")
+        self.err_width.setObjectName("ErrorLabel")
+        self.err_width.hide()
+
         self.input_length = QLineEdit()
         self.input_length.setPlaceholderText("Contoh: 15.2")
-        self.input_length.setStyleSheet("padding: 8px; font-weight: normal; font-size: 13px; border: 1px solid #ccc; border-radius: 4px; background: white;")
-        
-        lbl_w = QLabel("Lebar Jalan (Titik 1 ke 2) [Meter]:")
-        lbl_h = QLabel("Panjang Jalan (Titik 1 ke 4) [Meter]:")
-        lbl_w.setStyleSheet("font-weight: normal; border: none;")
-        lbl_h.setStyleSheet("font-weight: normal; border: none;")
-        
-        form_layout.addRow(lbl_w, self.input_width)
-        form_layout.addRow(lbl_h, self.input_length)
-        
-        right_layout.addWidget(input_group)
-        right_layout.addSpacing(25)
-        
-        # --- Ekusi ---
-        self.btn_calc = QPushButton("Hitung Kalibrasi (PPM) & Simpan")
-        self.btn_calc.setStyleSheet("padding: 15px; background-color: #2ecc71; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
+        self.input_length.setValidator(QDoubleValidator(0.1, 100000.0, 3, self))
+        self.err_length = QLabel("")
+        self.err_length.setObjectName("ErrorLabel")
+        self.err_length.hide()
+
+        form.addRow(QLabel("Lebar Jalan (Titik 1 ke 2)"), self.input_width)
+        form.addRow(self.err_width)
+        form.addRow(QLabel("Panjang Jalan (Titik 1 ke 4)"), self.input_length)
+        form.addRow(self.err_length)
+        rl.addWidget(form_group)
+
+        # Estimasi live
+        est = QFrame(); est.setObjectName("EstimateBox")
+        el = QVBoxLayout(est); el.setContentsMargins(14, 12, 14, 12); el.setSpacing(8)
+        est_title = QLabel("Prakiraan Hasil")
+        est_title.setObjectName("EstimateTitle")
+        el.addWidget(est_title)
+        grid = QGridLayout(); grid.setSpacing(12)
+        self.est_ppm_x = self._est_cell(grid, 0, 0, "PPM X")
+        self.est_ppm_y = self._est_cell(grid, 0, 1, "PPM Y")
+        self.est_area  = self._est_cell(grid, 1, 0, "Luas Area")
+        self.est_res   = self._est_cell(grid, 1, 1, "Resolusi BEV")
+        el.addLayout(grid)
+        rl.addWidget(est)
+
+        rl.addStretch()
+
+        self.lbl_status = QLabel("● Menunggu gambar CCTV…")
+        self.lbl_status.setObjectName("CalibStatus")
+        self.lbl_status.setProperty("state", "warn")
+        self.lbl_status.setWordWrap(True)
+        rl.addWidget(self.lbl_status)
+
+        self.btn_calc = QPushButton("Hitung Kalibrasi & Simpan")
+        self.btn_calc.setObjectName("BtnPrimary")
+        self.btn_calc.setIcon(theme.icon("save", "#FFFFFF", 14))
         self.btn_calc.clicked.connect(self.calculate_homography)
-        right_layout.addWidget(self.btn_calc)
-        
-        self.lbl_status = QLabel("Status: Menunggu 4 Titik...")
-        self.lbl_status.setStyleSheet("color: #e67e22; font-weight: bold; font-size: 14px; margin-top: 10px; border: none;")
-        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        right_layout.addWidget(self.lbl_status)
-        
-        self.image_label.pointsChanged.connect(self.on_points_changed)
-        
+        rl.addWidget(self.btn_calc)
+
         main_layout.addWidget(right_panel, stretch=3)
-        
+
+        self.image_label.pointsChanged.connect(self.on_points_changed)
+        self.input_width.textChanged.connect(self._update_estimate)
+        self.input_length.textChanged.connect(self._update_estimate)
+
         self.load_frame()
 
+    def _est_cell(self, grid, row, col, label_text):
+        cell = QVBoxLayout(); cell.setSpacing(2)
+        t = QLabel(label_text); t.setObjectName("EstimateTitle")
+        v = QLabel("--"); v.setObjectName("EstimateValue")
+        cell.addWidget(t); cell.addWidget(v)
+        grid.addLayout(cell, row, col)
+        return v
+
+    def _set_status(self, text, state):
+        self.lbl_status.setProperty("state", state)
+        self.lbl_status.setText(text)
+        self.lbl_status.style().unpolish(self.lbl_status)
+        self.lbl_status.style().polish(self.lbl_status)
+
     def load_frame(self):
-        self.lbl_status.setText("Status: Mengakses Server CCTV...")
-        self.lbl_status.setStyleSheet("color: #3498db; font-weight: bold; border: none;")
+        self._set_status("● Mengakses server CCTV…", "warn")
         QApplication.processEvents()
-        
+
         cap = cv2.VideoCapture(STREAM_URL)
         ret, frame = cap.read()
         cap.release()
-        
+
         if ret:
             self.image_label.set_cv_image(frame)
-            self.lbl_status.setText("Status: OK! Silakan klik 4 titik.")
-            self.lbl_status.setStyleSheet("color: #2ecc71; font-weight: bold; border: none;")
         else:
-            QMessageBox.warning(self, "Koneksi Gagal", "Gagal mengambil koneksi m3u8. Mode Demo aktif.")
-            frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-            cv2.putText(frame, "CCTV KONEKSI TERPUTUS", (300, 360), cv2.FONT_HERSHEY_SIMPLEX, 2, (100,100,100), 4)
-            self.image_label.set_cv_image(frame)
+            self._set_status("● Gagal terhubung ke CCTV — gunakan gambar lokal.", "err")
+            self._show_placeholder()
+
+    def _show_placeholder(self):
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        theme.put_text(frame, "GAGAL TERHUBUNG KE CCTV", (300, 330), (150, 155, 160), 1.4, 2)
+        theme.put_text(frame, "Klik \"Muat Gambar Lokal\" untuk kalibrasi dari file", (285, 380),
+                       (200, 205, 210), 0.8, 1)
+        self.image_label.set_cv_image(frame)
+
+    def load_local_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Pilih Gambar CCTV", "",
+            "Gambar (*.png *.jpg *.jpeg *.bmp)")
+        if not path:
+            return
+        frame = cv2.imread(path)
+        if frame is None:
+            self._set_status("● Gagal membaca file gambar.", "err")
+            return
+        self.image_label.set_cv_image(frame)
+
+    def reset_points(self):
+        self.image_label.clear()
 
     def on_points_changed(self, points):
-        if len(points) == 4:
-            self.lbl_status.setText("Status: 4 Titik Terkunci, Input Jarak.")
-            self.lbl_status.setStyleSheet("color: #2ecc71; font-weight: bold; border: none;")
-        else:
-            self.lbl_status.setText(f"Status: {len(points)}/4 Titik Dipilih.")
-            self.lbl_status.setStyleSheet("color: #e67e22; font-weight: bold; border: none;")
+        self._update_estimate()
+
+    def _valid_points(self):
+        pts = self.image_label.points
+        if len(pts) != 4:
+            return False
+        area = 0.0
+        for i in range(4):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % 4]
+            area += x1 * y2 - x2 * y1
+        return abs(area / 2.0) > 1.0
+
+    def _update_estimate(self):
+        pts = self.image_label.points
+        rw = _to_float(self.input_width.text())
+        rh = _to_float(self.input_length.text())
+
+        if not self._valid_points():
+            self.est_ppm_x.setText("--")
+            self.est_ppm_y.setText("--")
+            self.est_area.setText("--")
+            self.est_res.setText("--")
+            if not pts:
+                self._set_status("● Menunggu gambar CCTV…", "warn")
+            else:
+                self._set_status(f"● {len(pts)}/4 titik — tarik titik berikutnya.", "warn")
+            return
+
+        if rw is None or rh is None:
+            self.est_ppm_x.setText("--")
+            self.est_ppm_y.setText("--")
+            self.est_area.setText("--")
+            self.est_res.setText("--")
+            self._set_status("● 4 titik terkunci — masukkan jarak asli.", "warn")
+            return
+
+        dst_w = int(rw * PPM_SCALE)
+        dst_h = int(rh * PPM_SCALE)
+        self.est_ppm_x.setText(f"{PPM_SCALE:.2f}")
+        self.est_ppm_y.setText(f"{PPM_SCALE:.2f}")
+        self.est_area.setText(f"{rw * rh:.1f} m²")
+        self.est_res.setText(f"{dst_w} × {dst_h} px")
+        self._set_status("● Siap dihitung — klik tombol di bawah.", "ok")
 
     def calculate_homography(self):
-        points = self.image_label.points
-        if len(points) != 4:
-            QMessageBox.warning(self, "Peringatan", "Anda belum memilih 4 titik koordinat di layar CCTV!")
-            return
-            
-        try:
-            val_w = self.input_width.text().replace(',', '.')
-            val_h = self.input_length.text().replace(',', '.')
-            real_w = float(val_w)
-            real_h = float(val_h)
-        except ValueError:
-            QMessageBox.warning(self, "Peringatan", "Masukan angka jarak asli salah.\nPastikan anda mengisi dengan angka (contoh: 5.5).")
+        self.err_width.hide()
+        self.err_length.hide()
+
+        if not self._valid_points():
+            self._set_status("● Titik tidak valid — pastikan 4 titik tidak menyilang.", "err")
             return
 
-        # Skala resolusi Bird's Eye (50 pixel = 1 meter)
-        ppm_scale = 50 
-        dst_w = int(real_w * ppm_scale)
-        dst_h = int(real_h * ppm_scale)
-        
-        pts_src = np.array(points, dtype=np.float32)
+        rw = _to_float(self.input_width.text())
+        rh = _to_float(self.input_length.text())
+        ok = True
+        if rw is None:
+            self.err_width.setText("Isi dengan angka, contoh: 6.5")
+            self.err_width.show()
+            ok = False
+        if rh is None:
+            self.err_length.setText("Isi dengan angka, contoh: 15.2")
+            self.err_length.show()
+            ok = False
+        if not ok:
+            self._set_status("● Periksa kembali jarak yang diisi.", "err")
+            return
+
+        if os.path.exists(CALIB_FILE):
+            reply = QMessageBox.question(
+                self, "Ganti Kalibrasi",
+                "File kalibrasi yang tersimpan akan diganti.\nLanjutkan?")
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        dst_w = int(rw * PPM_SCALE)
+        dst_h = int(rh * PPM_SCALE)
+
+        pts_src = np.array(self.image_label.points, dtype=np.float32)
         pts_dst = np.array([
             [0, 0],
             [dst_w - 1, 0],
             [dst_w - 1, dst_h - 1],
-            [0, dst_h - 1]
+            [0, dst_h - 1],
         ], dtype=np.float32)
-        
+
         M = cv2.getPerspectiveTransform(pts_src, pts_dst)
-        ppm_x = dst_w / real_w
-        ppm_y = dst_h / real_h
-        
         calib_data = {
             "calibrated": True,
-            "points_cctv": points,
-            "real_world_m": {"width": real_w, "length": real_h},
+            "points_cctv": self.image_label.points,
+            "real_world_m": {"width": rw, "length": rh},
             "warped_resolution": {"width": dst_w, "height": dst_h},
             "transform_matrix": M.tolist(),
-            "ppm_x": ppm_x,
-            "ppm_y": ppm_y
+            "ppm_x": dst_w / rw,
+            "ppm_y": dst_h / rh,
         }
-        
-        # Simpan supaya bisa dipakai di inovation.py
-        with open("geospatial_calibration.json", "w") as f:
+
+        with open(CALIB_FILE, "w") as f:
             json.dump(calib_data, f, indent=4)
-            
-        # Potong & Tampilkan Preview Homography
+
         warped = cv2.warpPerspective(self.image_label.original_image, M, (dst_w, dst_h))
-        
-        QMessageBox.information(self, "Kalibrasi Berhasil!", 
-            f"Setelan Kalibrasi Geospasial sudah disimpan.\n\n"
-            f"Pixel-Per-Meter Sumbu X: {ppm_x:.2f} px/m\n"
-            f"Pixel-Per-Meter Sumbu Y: {ppm_y:.2f} px/m\n\n"
-            f"Jendela Pratinjau Bird's Eye View akan terbuka saat anda menekan OK.")
-            
-        cv2.imshow("Hasil Transformasi Bird's Eye View", warped)
-        cv2.waitKey(0)
-        cv2.destroyAllWindows()
+        self._set_status(f"● Kalibrasi tersimpan: {CALIB_FILE}", "ok")
+        BeVPreviewDialog(warped, self).exec()
+
 
 def main():
     app = QApplication(sys.argv)
     window = CalibrationDashboard()
     window.show()
     sys.exit(app.exec())
+
 
 if __name__ == "__main__":
     main()

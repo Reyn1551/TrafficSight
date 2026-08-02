@@ -17,11 +17,13 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread
 from PyQt6.QtGui import QImage, QPixmap, QFont, QColor
 from filterpy.kalman import KalmanFilter
+import theme
+import geometry
 
 # ============================================================
 #  TrafficSight — Sistem Analisis dan Pemantauan Lalu Lintas
 #  Lalu Lintas Kota Yogyakarta
-#  v2.0 — Fixed cx bug + SQLite logging + Virtual Line Counter
+#  v3.0 — UI redesign: design tokens, dual theme, Lucide icons
 # ============================================================
 
 STREAM_URLS = {
@@ -41,14 +43,26 @@ OVERSPEED_KMH  = 60.0
 SPEED_CAP_KMH  = 140.0
 LINES_FILE     = "counting_lines.json"
 IS_EDITING_LINES = False
+DRAGGING = None  # (arm, "start"|"end") saat ujung garis sedang ditarik
 
-# ── Virtual counting line (4 Lengan Persimpangan) ──
+# ── Virtual counting line (4 Lengan Persimpangan, sudut bebas) ──
+# Format: dua titik ujung {x1, y1, x2, y2}. Setiap kendaraan yang
+# menyilang garis mana pun dihitung SATU KALI (dedup di VirtualLineCounter).
 COUNTING_LINES = {
-    "Utara":  {"type": "H", "y": 310, "x1": 350, "x2": 700},
-    "Selatan":{"type": "H", "y": 580, "x1": 350, "x2": 750},
-    "Barat":  {"type": "V", "x": 150, "y1": 310, "y2": 580},
-    "Timur":  {"type": "V", "x": 970, "y1": 260, "y2": 520},
+    "Utara":  {"x1": 350, "y1": 310, "x2": 700, "y2": 310},
+    "Selatan":{"x1": 350, "y1": 580, "x2": 750, "y2": 580},
+    "Barat":  {"x1": 150, "y1": 310, "x2": 150, "y2": 580},
+    "Timur":  {"x1": 970, "y1": 260, "x2": 970, "y2": 520},
 }
+
+def _migrate_line(cfg):
+    """Konversi format lama {type: H/V, y/x, x1..} → endpoint {x1,y1,x2,y2}."""
+    if "type" in cfg:
+        if cfg["type"] == "H":
+            y = cfg["y"]
+            return {"x1": cfg["x1"], "y1": y, "x2": cfg["x2"], "y2": y}
+        return {"x1": cfg["x"], "y1": cfg["y1"], "x2": cfg["x"], "y2": cfg["y2"]}
+    return cfg
 
 def load_lines_config():
     global COUNTING_LINES
@@ -58,7 +72,9 @@ def load_lines_config():
                 saved = json.load(f)
                 if CURRENT_STREAM_URL in saved:
                     COUNTING_LINES.clear()
-                    COUNTING_LINES.update(saved[CURRENT_STREAM_URL])
+                    COUNTING_LINES.update({
+                        arm: _migrate_line(cfg) for arm, cfg in saved[CURRENT_STREAM_URL].items()
+                    })
         except Exception as e:
             write_log(f"Gagal memuat {LINES_FILE}: {e}")
 
@@ -190,7 +206,7 @@ class StableStreamer:
         self.proc    = None
         self._lock   = threading.Lock()
         self.cmd = [
-            'ffmpeg','-reconnect','1','-reconnect_streamed','1',
+            'ffmpeg','-nostdin','-reconnect','1','-reconnect_streamed','1',
             '-reconnect_delay_max','10','-i',src,
             '-vsync','passthrough','-f','rawvideo',
             '-pix_fmt','bgr24','-s',f'{width}x{height}',
@@ -199,7 +215,8 @@ class StableStreamer:
 
     def start(self):
         self.proc   = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, bufsize=10**8)
+                                       stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                       bufsize=10**8)
         self.thread = threading.Thread(target=self._update, daemon=True)
         self.thread.start()
         return self
@@ -212,9 +229,11 @@ class StableStreamer:
                 write_log("Koneksi putus, mencoba reconnect...")
                 with self._lock: self.proc.kill()
                 time.sleep(2)
+                if self.stopped: return
                 with self._lock:
                     self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
-                                                 stderr=subprocess.PIPE, bufsize=10**8)
+                                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                                 bufsize=10**8)
                 continue
             frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3))
             try:
@@ -231,7 +250,9 @@ class StableStreamer:
     def stop(self):
         self.stopped = True
         with self._lock:
-            if self.proc: self.proc.kill()
+            if self.proc:
+                self.proc.kill()
+                self.proc = None
 
 
 # ===============================================================
@@ -368,80 +389,51 @@ class SpeedEstimator:
 #  VIRTUAL LINE COUNTER
 # ===============================================================
 class VirtualLineCounter:
+    """Penghitung kendaraan melewati garis virtual.
+
+    Aturan: setiap kendaraan yang menyilang garis mana pun dihitung,
+    tetapi SATU kendaraan hanya dihitung SATU KALI. Kendaraan yang
+    melewati 2 garis (mis. belok Timur → Selatan) hanya dihitung pada
+    garis pertama yang disilangnya.
+    """
     def __init__(self):
-        self.prev_pos   = {}   # track_id → (cx, cy)
-        self.counted    = defaultdict(set)  # arm → set of track_id
-        self.counts_arm = defaultdict(lambda: defaultdict(int))
-        self.unique_total = 0
+        self.prev_pos   = {}    # track_id → (cx, cy)
+        self.counted    = set() # track_id yang sudah dihitung
+        self.counts_arm = defaultdict(int)  # arm → total kendaraan
         self._lock      = threading.Lock()
 
     def update(self, track_id: int, cx: int, cy: int, class_name: str,
                speed_kmh: float, camera: str) -> bool:
-        """Returns True jika crossing terjadi pada frame ini."""
+        """True jika track menyilang salah satu garis pada frame ini."""
         with self._lock:
+            if track_id in self.counted:
+                return False  # sudah dihitung di garis lain → lewati
             prev = self.prev_pos.get(track_id)
             self.prev_pos[track_id] = (cx, cy)
             if prev is None:
                 return False
 
-            px, py = prev
-            crossed_any = False
             for arm, cfg in COUNTING_LINES.items():
-                if track_id in self.counted[arm]:
-                    continue
-                crossed = False
-                if cfg["type"] == "H":
-                    # Garis horizontal: cek apakah lintasi y, dan cx dalam range x
-                    in_range = cfg["x1"] <= cx <= cfg["x2"]
-                    crossed  = in_range and ((py < cfg["y"] <= cy) or (py > cfg["y"] >= cy))
-                else:
-                    # Garis vertikal: cek apakah lintasi x, dan cy dalam range y
-                    in_range = cfg["y1"] <= cy <= cfg["y2"]
-                    crossed  = in_range and ((px < cfg["x"] <= cx) or (px > cfg["x"] >= cx))
-
-                if crossed:
-                    # Tentukan event masuk / keluar berdasarkan lengan persimpangan
-                    if arm == "Utara":
-                        event = "masuk" if cy > py else "keluar"
-                    elif arm == "Selatan":
-                        event = "masuk" if cy < py else "keluar"
-                    elif arm == "Barat":
-                        event = "masuk" if cx > px else "keluar"
-                    elif arm == "Timur":
-                        event = "masuk" if cx < px else "keluar"
-                    else:
-                        event = "lintas"
-
-                    # Hitung unique vehicles
-                    is_new_unique = True
-                    for a, track_set in self.counted.items():
-                        if track_id in track_set:
-                            is_new_unique = False
-                            break
-                    if is_new_unique:
-                        self.unique_total += 1
-
-                    self.counted[arm].add(track_id)
-                    self.counts_arm[arm][event] += 1
-                    
-                    # Store as Arm-Event
-                    dir_label = f"{arm}-{event}"
-                    db_insert_crossing(camera, track_id, class_name, speed_kmh, dir_label)
-                    write_log(f"[LINE] {class_name} #{track_id} {dir_label} {speed_kmh:.1f} km/h")
-                    crossed_any = True
-
-            return crossed_any
+                if geometry.segment_intersect(
+                        prev, (cx, cy),
+                        (cfg["x1"], cfg["y1"]), (cfg["x2"], cfg["y2"])):
+                    self.counted.add(track_id)
+                    self.counts_arm[arm] += 1
+                    db_insert_crossing(camera, track_id, class_name, speed_kmh, arm)
+                    write_log(f"[LINE] {class_name} #{track_id} lewat {arm} "
+                              f"{speed_kmh:.1f} km/h")
+                    return True
+            return False
 
     def get_summary(self) -> dict:
         with self._lock:
-            # Mengembalikan total unik dan dictionary masuk/keluar per lengan
-            return {"unique_total": self.unique_total, "per_arm": {k: dict(v) for k, v in self.counts_arm.items()}}
+            return {"unique_total": len(self.counted),
+                    "per_arm": dict(self.counts_arm)}
 
     def remove(self, track_id: int):
         with self._lock:
             self.prev_pos.pop(track_id, None)
-            for arm in self.counted.values():
-                arm.discard(track_id)
+            self.counted.discard(track_id)
 
 
 # ===============================================================
@@ -609,22 +601,19 @@ class VideoThread(QThread):
                 if not detections:
                     self.background_frame = frame.copy()
 
-                # ── Gambar virtual counting line multi-arah ──
+                # ── Gambar virtual counting line (sudut bebas, berarah) ──
+                ol = theme.OVERLAY
                 for arm, cfg in COUNTING_LINES.items():
-                    if cfg["type"] == "H":
-                        cv2.line(frame, (cfg["x1"], cfg["y"]), (cfg["x2"], cfg["y"]), (0,255,255), 2)
-                        cv2.putText(frame, arm, (cfg["x1"], cfg["y"]-8),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,255,255), 1)
-                        if IS_EDITING_LINES:
-                            cv2.circle(frame, (cfg["x1"], cfg["y"]), 12, (0,0,255), -1)
-                            cv2.circle(frame, (cfg["x2"], cfg["y"]), 12, (0,0,255), -1)
-                    else:
-                        cv2.line(frame, (cfg["x"], cfg["y1"]), (cfg["x"], cfg["y2"]), (0,255,255), 2)
-                        cv2.putText(frame, arm, (cfg["x"]+5, cfg["y1"]+20),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,255,255), 1)
-                        if IS_EDITING_LINES:
-                            cv2.circle(frame, (cfg["x"], cfg["y1"]), 12, (0,0,255), -1)
-                            cv2.circle(frame, (cfg["x"], cfg["y2"]), 12, (0,0,255), -1)
+                    p1 = (cfg["x1"], cfg["y1"])
+                    p2 = (cfg["x2"], cfg["y2"])
+                    cv2.line(frame, p1, p2, ol["line"], 2)
+                    theme.put_text(frame, arm, (p1[0], p1[1] - 8), ol["line"], 0.5, 1)
+                    if IS_EDITING_LINES:
+                        for label, pt in (("start", p1), ("end", p2)):
+                            active = DRAGGING == (arm, label)
+                            color = ol["line"] if active else ol["handle"]
+                            cv2.circle(frame, pt, 10, color, -1)
+                            cv2.circle(frame, pt, 10, ol["label_text"], 1)
 
                 if detections:
                     current_ids = []
@@ -634,15 +623,14 @@ class VideoThread(QThread):
                         cx = int((x1+x2)/2); cy = int((y1+y2)/2)
                         current_ids.append(obj_id)
 
-                        # Trajectory
-                        val = sum(ord(c) for c in name)
-                        tc  = ((val*45)%255, (val*89+100)%255, (val*123+150)%255)
+                        # Trajectory — satu warna palet
                         if obj_id in self.last_centroids:
-                            cv2.line(self.trajectory_mask, self.last_centroids[obj_id], (cx,cy), tc, 2)
+                            cv2.line(self.trajectory_mask, self.last_centroids[obj_id],
+                                     (cx, cy), ol["trajectory"], 2)
                         self.last_centroids[obj_id] = (cx, cy)
 
-                        # Bounding box warna
-                        color = (0,0,255) if speed > OVERSPEED_KMH else ((val*45)%255, (val*89)%255, (val*123)%255)
+                        # Bounding box: amber normal, merah hanya overspeed
+                        color = ol["bbox_over"] if speed > OVERSPEED_KMH else ol["bbox"]
                         l = 15
                         for px,py in [(x1,y1),(x2,y1),(x1,y2),(x2,y2)]:
                             dx = l if px==x1 else -l
@@ -650,15 +638,17 @@ class VideoThread(QThread):
                             cv2.line(frame,(px,py),(px+dx,py),color,2)
                             cv2.line(frame,(px,py),(px,py+dy),color,2)
 
-                        # Velocity arrow
-                        cv2.arrowedLine(frame,(cx,cy),(int(cx+vx*5),int(cy+vy*5)),(255,0,255),2)
-                        cv2.circle(frame,(cx,cy),4,(0,0,255),-1)
+                        # Velocity arrow + centroid
+                        cv2.arrowedLine(frame,(cx,cy),(int(cx+vx*5),int(cy+vy*5)),
+                                        ol["velocity"],2)
+                        cv2.circle(frame,(cx,cy),4,ol["centroid"],-1)
 
                         # Label
                         text = f"[{obj_id}] {name.upper()} {speed:.1f}km/h {direction}"
                         (tw,_),_ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
                         cv2.rectangle(frame,(x1,y1-22),(x1+tw+4,y1),color,-1)
-                        cv2.putText(frame,text,(x1+2,y1-6),cv2.FONT_HERSHEY_SIMPLEX,0.42,(255,255,255),1)
+                        theme.put_text(frame,text,(x1+2,y1-6),
+                                       ol["label_text"], 0.42, 1)
 
                     stale = [k for k in self.last_centroids if k not in current_ids]
                     for k in stale: del self.last_centroids[k]
@@ -702,9 +692,12 @@ class VideoThread(QThread):
             return
         result = cv2.add(self.background_frame, self.trajectory_mask)
         cam    = next((n for n,u in STREAM_URLS.items() if u==CURRENT_STREAM_URL), "Unknown")
-        cv2.putText(result,"TrafficSight — TRAJECTORY MAP",(30,50),cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,255),2)
-        cv2.putText(result,f"Location: {cam}",(30,90),cv2.FONT_HERSHEY_SIMPLEX,0.8,(255,255,255),2)
-        cv2.putText(result,datetime.now().strftime("%Y-%m-%d %H:%M:%S"),(30,120),cv2.FONT_HERSHEY_SIMPLEX,0.6,(200,200,200),1)
+        ol = theme.OVERLAY
+        theme.put_text(result, "TrafficSight - PETA TRAJEKTORI", (30, 50),
+                       ol["line"], 1.0, 2)
+        theme.put_text(result, f"Lokasi: {cam}", (30, 90), (255, 255, 255), 0.8, 2)
+        theme.put_text(result, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                       (30, 120), (210, 210, 210), 0.6, 1)
         fname = f"trajectory_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
         cv2.imwrite(fname, result)
         write_log(f"Trajectory saved: {fname}")
@@ -739,22 +732,30 @@ class VideoLabel(QLabel):
         y_frame = int((y_label - pad_y) / scale)
         return x_frame, y_frame
 
-    def mousePressEvent(self, ev):
-        if not IS_EDITING_LINES: return
-        x_f, y_f = self.get_frame_coords(ev.pos().x(), ev.pos().y())
-        min_dist = 60
-        self.active_arm = None
-        self.active_attr = None
-        
+    def _hit_test(self, x_f, y_f):
+        """Handle terdekat dalam 60px → (arm, "start"|"end") atau (None, None)."""
+        best, best_d = None, 60
         for arm, cfg in COUNTING_LINES.items():
-            pts = [("start", cfg["x1"], cfg["y"]), ("end", cfg["x2"], cfg["y"])] if cfg["type"] == "H" else \
-                  [("start", cfg["x"], cfg["y1"]), ("end", cfg["x"], cfg["y2"])]
-            for ptype, px, py in pts:
-                dist = math.hypot(x_f - px, y_f - py)
-                if dist < min_dist:
-                    min_dist = dist
-                    self.active_arm = arm
-                    self.active_attr = ptype
+            for label, pt in (("start", (cfg["x1"], cfg["y1"])),
+                              ("end", (cfg["x2"], cfg["y2"]))):
+                d = math.hypot(x_f - pt[0], y_f - pt[1])
+                if d < best_d:
+                    best, best_d = (arm, label), d
+        return best or (None, None)
+
+    def mousePressEvent(self, ev):
+        if not IS_EDITING_LINES:
+            super().mousePressEvent(ev)
+            return
+        x_f, y_f = self.get_frame_coords(ev.pos().x(), ev.pos().y())
+        arm, label = self._hit_test(x_f, y_f)
+        if ev.button() == Qt.MouseButton.LeftButton and arm:
+            self.active_arm = arm
+            self.active_attr = label
+            global DRAGGING
+            DRAGGING = (arm, label)
+        else:
+            super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
         if not IS_EDITING_LINES:
@@ -763,31 +764,27 @@ class VideoLabel(QLabel):
 
         x_f, y_f = self.get_frame_coords(ev.pos().x(), ev.pos().y())
         if not self.active_arm:
-            hovering = False
-            for arm, cfg in COUNTING_LINES.items():
-                pts = [(cfg["x1"], cfg["y"]), (cfg["x2"], cfg["y"])] if cfg["type"] == "H" else \
-                      [(cfg["x"], cfg["y1"]), (cfg["x"], cfg["y2"])]
-                if any(math.hypot(x_f - px, y_f - py) < 60 for px, py in pts):
-                    hovering = True
-            self.setCursor(Qt.CursorShape.PointingHandCursor if hovering else Qt.CursorShape.CrossCursor)
+            arm, target = self._hit_test(x_f, y_f)
+            hover = arm is not None
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hover
+                           else Qt.CursorShape.CrossCursor)
             return
 
         x_f = max(0, min(WIDTH, x_f))
         y_f = max(0, min(HEIGHT, y_f))
-        
+
         cfg = COUNTING_LINES[self.active_arm]
-        if cfg["type"] == "H":
-            cfg["y"] = y_f
-            if self.active_attr == "start": cfg["x1"] = x_f
-            else: cfg["x2"] = x_f
+        if self.active_attr == "start":
+            cfg["x1"], cfg["y1"] = x_f, y_f
         else:
-            cfg["x"] = x_f
-            if self.active_attr == "start": cfg["y1"] = y_f
-            else: cfg["y2"] = y_f
+            cfg["x2"], cfg["y2"] = x_f, y_f
 
     def mouseReleaseEvent(self, ev):
         if self.active_arm:
             self.active_arm = None
+            self.active_attr = None
+            global DRAGGING
+            DRAGGING = None
             save_lines_config()
 
 # ===============================================================
@@ -796,133 +793,169 @@ class VideoLabel(QLabel):
 class TrafficSightWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("🚦 TrafficSight — Sistem Analisis dan Pemantauan Lalu Lintas")
+        self.setWindowTitle("TrafficSight — Pemantauan Lalu Lintas Kota Yogyakarta")
         self.setMinimumSize(1500, 900)
-        self._setup_theme()
+        theme.apply_theme(self)
+        self._fs = False
 
         central = QWidget()
         self.setCentralWidget(central)
-        root = QHBoxLayout(central)
+        root = QVBoxLayout(central)
         root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(15)
+        root.setSpacing(12)
 
-        # ── LEFT: Video + Controls ──
-        left = QVBoxLayout()
+        # ── TOP BAR: brand + kontrol stream ──
+        self.top_bar = QFrame(); self.top_bar.setObjectName("TopBar")
+        tl = QHBoxLayout(self.top_bar); tl.setContentsMargins(16, 10, 16, 10); tl.setSpacing(10)
+
+        self.brand_icon = QLabel()
+        brand = QLabel("TrafficSight"); brand.setObjectName("BrandTitle")
+        self.cam_icon = QLabel()
+
+        self.stream_combo = QComboBox()
+        self.stream_combo.setObjectName("StreamCombo")
+        self.stream_combo.setFixedHeight(32)
+        for n in STREAM_URLS: self.stream_combo.addItem(n)
+        self.stream_combo.currentTextChanged.connect(self.change_stream)
+
+        self.btn_theme = QPushButton(); self.btn_theme.setObjectName("BtnNeutral")
+        self.btn_theme.setFixedSize(36, 32)
+        self.btn_theme.setToolTip("Ganti tema terang/gelap")
+        self.btn_theme.clicked.connect(self.toggle_theme)
+
+        self.btn_edit_lines = QPushButton("Edit Garis"); self.btn_edit_lines.setObjectName("BtnNeutral")
+        self.btn_pause = QPushButton("Pause"); self.btn_pause.setObjectName("BtnWarning")
+        self.btn_stop  = QPushButton("Stop");  self.btn_stop.setObjectName("BtnDanger")
+        self.btn_fs    = QPushButton();        self.btn_fs.setObjectName("BtnNeutral")
+        self.btn_fs.setFixedSize(36, 32)
+        self.btn_fs.setToolTip("Mode layar penuh")
+        for b in [self.btn_edit_lines, self.btn_pause, self.btn_stop]: b.setFixedHeight(32)
+
+        self.btn_edit_lines.clicked.connect(self.open_edit_lines)
+        self.btn_pause.clicked.connect(self.toggle_pause)
+        self.btn_stop.clicked.connect(self.stop_stream)
+        self.btn_fs.clicked.connect(self.toggle_fullscreen)
+
+        tl.addWidget(self.brand_icon); tl.addWidget(brand)
+        tl.addSpacing(10)
+        tl.addWidget(self.cam_icon); tl.addWidget(self.stream_combo)
+        tl.addStretch()
+        tl.addWidget(self.btn_theme)
+        tl.addWidget(self.btn_edit_lines); tl.addWidget(self.btn_pause)
+        tl.addWidget(self.btn_stop);       tl.addWidget(self.btn_fs)
+        root.addWidget(self.top_bar)
+
+        # ── BAND METRIK: terlihat penuh, tidak bergantung tab ──
+        self.metric_band = QWidget()
+        mb = QHBoxLayout(self.metric_band); mb.setContentsMargins(0, 0, 0, 0); mb.setSpacing(12)
+        self._metric_icons = []
+        self._card_total, self.lbl_total = self._make_metric_card("Terdeteksi", "radar", "info")
+        self._card_over,  self.lbl_overspeed = self._make_metric_card("Overspeed", "gauge", "danger")
+        self._card_cross, self.lbl_crossings = self._make_metric_card("Lewat Garis", "route", "accent")
+        for c in [self._card_total, self._card_over, self._card_cross]:
+            mb.addWidget(c, 1)
+        root.addWidget(self.metric_band)
+
+        # ── TENGAH: video + panel samping bertab ──
+        middle = QHBoxLayout(); middle.setSpacing(12)
 
         self.video_label = VideoLabel()
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setMinimumSize(960, 540)
         vf = QFrame(); vf.setObjectName("VideoFrame")
-        vl = QVBoxLayout(vf); vl.setContentsMargins(0,0,0,0)
+        vl = QVBoxLayout(vf); vl.setContentsMargins(0, 0, 0, 0)
         vl.addWidget(self.video_label)
-        left.addWidget(vf, stretch=1)
+        middle.addWidget(vf, stretch=3)
 
-        # Controls bar
-        ctrl = QFrame(); ctrl.setObjectName("ControlFrame")
-        cl   = QHBoxLayout(ctrl); cl.setContentsMargins(15,10,15,10)
+        # Panel samping: tab Ringkasan + Deteksi
+        self.side_tabs = QTabWidget()
+        self.side_tabs.setObjectName("SideTabs")
+        self.side_tabs.setFixedWidth(340)
 
-        self.status_labels = {}
-        for item in ['FPS','Buffer','Delay','Status']:
-            card = QFrame(); card.setObjectName("MetricCard")
-            vb   = QVBoxLayout(card); vb.setSpacing(2); vb.setContentsMargins(12,8,12,8)
-            t = QLabel(item); t.setStyleSheet("color:#00ffcc;font-size:10px;font-weight:bold;")
-            v = QLabel("--"); v.setStyleSheet("color:#fff;font-size:16px;font-weight:bold;")
-            v.setFont(QFont("Consolas",12))
-            vb.addWidget(t); vb.addWidget(v)
-            cl.addWidget(card)
-            self.status_labels[item.lower()] = v
+        summary_tab = QWidget()
+        sv = QVBoxLayout(summary_tab); sv.setContentsMargins(12, 12, 12, 12); sv.setSpacing(10)
 
-        self.stream_combo = QComboBox()
-        self.stream_combo.setObjectName("StreamCombo")
-        for n in STREAM_URLS: self.stream_combo.addItem(n)
-        self.stream_combo.setFixedHeight(32)
-        self.stream_combo.currentTextChanged.connect(self.change_stream)
-        cl.addWidget(QLabel("📹")); cl.addWidget(self.stream_combo)
-        cl.addStretch()
-
-        self.btn_edit_lines = QPushButton("⚙️ Edit Garis"); self.btn_edit_lines.setObjectName("BtnNormal")
-        self.btn_pause = QPushButton("⏸ Pause"); self.btn_pause.setObjectName("BtnWarning")
-        self.btn_stop  = QPushButton("⏹ Stop");  self.btn_stop.setObjectName("BtnDanger")
-        
-        self.btn_edit_lines.setFixedSize(110,32)
-        for b in [self.btn_pause, self.btn_stop]: b.setFixedSize(110,32)
-        
-        self.btn_edit_lines.clicked.connect(self.open_edit_lines)
-        self.btn_pause.clicked.connect(self.toggle_pause)
-        self.btn_stop.clicked.connect(self.stop_stream)
-        
-        cl.addWidget(self.btn_edit_lines); cl.addWidget(self.btn_pause); cl.addWidget(self.btn_stop)
-        left.addWidget(ctrl)
-        root.addLayout(left, stretch=7)
-
-        # ── RIGHT: Analytics Panel ──
-        right = QVBoxLayout(); right.setSpacing(10)
-
-        hdr = QLabel("TrafficSight ANALYTICS")
-        hdr.setStyleSheet("color:#00ffcc;font-size:15px;font-weight:800;letter-spacing:2px;padding:8px;")
-        hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        right.addWidget(hdr)
-
-        # Metric cards row
-        mrow = QHBoxLayout()
-        self.lbl_total     = QLabel("0")
-        self.lbl_overspeed = QLabel("0")
-        self.lbl_crossings = QLabel("0")
-        for title, lbl, color in [
-            ("TERDETEKSI",  self.lbl_total,     "#3498db"),
-            ("OVERSPEED",   self.lbl_overspeed,  "#ff4757"),
-            ("LINE CROSS",  self.lbl_crossings,  "#2ecc71"),
-        ]:
-            card = QFrame(); card.setObjectName("MetricCard")
-            vb   = QVBoxLayout(card)
-            t = QLabel(title); t.setStyleSheet(f"color:{color};font-size:9px;font-weight:bold;")
-            lbl.setStyleSheet("color:white;font-size:22px;font-weight:bold;")
-            vb.addWidget(t); vb.addWidget(lbl)
-            mrow.addWidget(card)
-        right.addLayout(mrow)
-
-        # Geospatial status
         gs = QFrame(); gs.setObjectName("MetricCard")
-        gl = QVBoxLayout(gs)
-        ghr = QHBoxLayout()
-        ghr.addWidget(QLabel("⚙️ GEOSPATIAL"))
-        self.lbl_calib = QLabel("✅ AKTIF")
-        self.lbl_calib.setStyleSheet("color:#2ecc71;font-size:13px;font-weight:bold;")
-        ghr.addStretch(); ghr.addWidget(self.lbl_calib)
+        gl = QVBoxLayout(gs); gl.setContentsMargins(14, 12, 14, 12); gl.setSpacing(8)
+        ghr = QHBoxLayout(); ghr.setSpacing(8)
+        self.gs_icon = QLabel()
+        ghr.addWidget(self.gs_icon)
+        gt = QLabel("Geospasial"); gt.setObjectName("CardTitle")
+        ghr.addWidget(gt); ghr.addStretch()
+        self.lbl_calib = QLabel("● Aktif"); self.lbl_calib.setObjectName("CalibStatus")
+        ghr.addWidget(self.lbl_calib)
         gl.addLayout(ghr)
-        info = QLabel("Homografi + cx per-kendaraan\nppm_x & ppm_y dihitung dinamis")
-        info.setStyleSheet("color:#718096;font-size:10px;")
+        info = QLabel("Homografi + titik pusat per kendaraan\nppm_x & ppm_y dihitung dinamis")
+        info.setObjectName("Muted"); info.setWordWrap(True)
         gl.addWidget(info)
-        right.addWidget(gs)
+        sv.addWidget(gs)
 
-        # Line counter summary
         lc_frame = QFrame(); lc_frame.setObjectName("MetricCard")
-        lc_layout = QVBoxLayout(lc_frame)
-        lc_title = QLabel("📊 KENDARAAN LEWAT GARIS")
-        lc_title.setStyleSheet("color:#00ffcc;font-size:11px;font-weight:bold;")
-        lc_layout.addWidget(lc_title)
-        self.lbl_line_detail = QLabel("Motor: 0 | Mobil: 0 | Truk: 0")
-        self.lbl_line_detail.setStyleSheet("color:#e2e8f0;font-size:11px;")
-        self.lbl_line_detail.setWordWrap(True)
+        lc_layout = QVBoxLayout(lc_frame); lc_layout.setContentsMargins(14, 12, 14, 12); lc_layout.setSpacing(8)
+        lch = QHBoxLayout(); lch.setSpacing(8)
+        self.lc_icon = QLabel()
+        lch.addWidget(self.lc_icon)
+        lc_title = QLabel("Kendaraan Lewat Garis"); lc_title.setObjectName("CardTitle")
+        lch.addWidget(lc_title); lch.addStretch()
+        lc_layout.addLayout(lch)
+        self.lbl_line_detail = QLabel("Belum ada kendaraan melintas")
+        self.lbl_line_detail.setObjectName("Muted"); self.lbl_line_detail.setWordWrap(True)
         lc_layout.addWidget(self.lbl_line_detail)
-        right.addWidget(lc_frame)
+        sv.addWidget(lc_frame)
 
-        # Detection table
+        si_frame = QFrame(); si_frame.setObjectName("MetricCard")
+        si_layout = QVBoxLayout(si_frame); si_layout.setContentsMargins(14, 12, 14, 12); si_layout.setSpacing(8)
+        sih = QHBoxLayout(); sih.setSpacing(8)
+        self.si_icon = QLabel()
+        sih.addWidget(self.si_icon)
+        si_title = QLabel("Sumber Kamera"); si_title.setObjectName("CardTitle")
+        sih.addWidget(si_title); sih.addStretch()
+        si_layout.addLayout(sih)
+        self.lbl_camera = QLabel("Menghubungkan…")
+        self.lbl_camera.setObjectName("Muted"); self.lbl_camera.setWordWrap(True)
+        si_layout.addWidget(self.lbl_camera)
+        sv.addWidget(si_frame)
+        sv.addStretch()
+
+        det_tab = QWidget()
+        dt = QVBoxLayout(det_tab); dt.setContentsMargins(0, 0, 0, 0); dt.setSpacing(0)
+
         self.log_table = QTableWidget(0, 5)
-        self.log_table.setHorizontalHeaderLabels(["ID","Kelas","Spd","Arah","Status"])
+        self.log_table.setHorizontalHeaderLabels(["ID", "Kelas", "Kecepatan", "Arah", "Status"])
         self.log_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.log_table.verticalHeader().setVisible(False)
         self.log_table.setObjectName("LogTable")
         self.log_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.log_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        right.addWidget(self.log_table, stretch=1)
+        self.log_table.setAlternatingRowColors(True)
+        dt.addWidget(self.log_table)
 
-        root.addLayout(right, stretch=3)
+        self.side_tabs.addTab(summary_tab, "Ringkasan")
+        self.side_tabs.addTab(det_tab, "Deteksi")
+        middle.addWidget(self.side_tabs)
+        root.addLayout(middle, stretch=1)
 
+        self._apply_icons()
+
+        # ── STATUS BAR: pesan kiri, info teknis ringkas kanan ──
         self.known_ids     = set()
         self.overspeed_cnt = 0
         self.status_bar    = QStatusBar(); self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("TrafficSight siap.")
+        self.status_labels = {}
+        status_lbl = QLabel("● Siap"); status_lbl.setObjectName("StatusLabel")
+        status_lbl.setProperty("state", "stopped")
+        self.status_labels['status'] = status_lbl
+        for key in ['fps', 'buffer', 'delay']:
+            lbl = QLabel("--"); lbl.setObjectName("StatusInfo")
+            self.status_labels[key] = lbl
+        self.status_bar.addPermanentWidget(status_lbl)
+        self.status_bar.addPermanentWidget(self._status_info("FPS"))
+        self.status_bar.addPermanentWidget(self.status_labels['fps'])
+        self.status_bar.addPermanentWidget(self._status_info("Buffer"))
+        self.status_bar.addPermanentWidget(self.status_labels['buffer'])
+        self.status_bar.addPermanentWidget(self._status_info("Tunda"))
+        self.status_bar.addPermanentWidget(self.status_labels['delay'])
 
         # Timer update line counter info setiap 2 detik
         self._line_timer = QTimer()
@@ -931,55 +964,86 @@ class TrafficSightWindow(QMainWindow):
 
         self.init_stream()
 
-    # ── THEME ──────────────────────────────────────────────
-    def _setup_theme(self):
-        self.setStyleSheet("""
-            QMainWindow,QWidget{background:#0a0e17;}
-            QLabel{color:#e2e8f0;}
-            QFrame#VideoFrame{background:#000;border:2px solid #1e293b;border-radius:8px;}
-            QFrame#ControlFrame{background:#0f172a;border-radius:8px;border:1px solid #1e293b;}
-            QFrame#MetricCard{background:#1e293b;border-radius:6px;border:1px solid #334155;}
-            QPushButton{color:#fff;border:none;border-radius:5px;font-weight:bold;background:#3b82f6;}
-            QPushButton:hover{background:#60a5fa;}
-            QPushButton#BtnNormal{background:#3b82f6;}
-            QPushButton#BtnNormal:hover{background:#60a5fa;}
-            QPushButton#BtnWarning{background:#f59e0b;}
-            QPushButton#BtnWarning:hover{background:#fbbf24;}
-            QPushButton#BtnDanger{background:#ef4444;}
-            QPushButton#BtnDanger:hover{background:#f87171;}
-            QComboBox{background:#1e293b;color:#fff;border:1px solid #334155;border-radius:4px;padding:4px 8px;font-weight:bold;min-width:160px;}
-            QComboBox QAbstractItemView{background:#0f172a;color:#fff;selection-background-color:#3b82f6;}
-            QTableWidget#LogTable{background:#0f172a;alternate-background-color:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;gridline-color:#334155;font-size:11px;}
-            QHeaderView::section{background:#1e293b;color:#94a3b8;font-weight:bold;border:none;border-bottom:2px solid #334155;padding:4px;}
-            QStatusBar{background:#0a0e17;color:#94a3b8;border-top:1px solid #1e293b;}
-        """)
+    def _make_metric_card(self, title, icon_name, color_key):
+        card = QFrame(); card.setObjectName("MetricCard")
+        h = QHBoxLayout(card); h.setContentsMargins(16, 12, 16, 12); h.setSpacing(12)
+        ico = QLabel(); ico.setFixedSize(22, 22); ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        v = QVBoxLayout(); v.setSpacing(0)
+        t = QLabel(title); t.setObjectName("MetricTitle")
+        lbl = QLabel("0"); lbl.setObjectName("MetricValue")
+        v.addWidget(t); v.addWidget(lbl)
+        h.addWidget(ico); h.addLayout(v); h.addStretch()
+        self._metric_icons.append((ico, icon_name, color_key))
+        return card, lbl
+
+    def _status_info(self, label):
+        lbl = QLabel(label); lbl.setObjectName("StatusInfo")
+        return lbl
+
+    def _apply_icons(self):
+        c = theme.t
+        self.btn_theme.setIcon(theme.icon("sun" if c("name") == "dark" else "moon",
+                                           c("textSecondary"), 14))
+        self.btn_edit_lines.setIcon(theme.icon("sliders-horizontal", c("textSecondary"), 14))
+        paused = getattr(self, 'video_thread', None) and self.video_thread.paused
+        self.btn_pause.setIcon(theme.icon("play" if paused else "pause", c("onWarning"), 14))
+        self.btn_stop.setIcon(theme.icon("square", c("onDanger"), 14))
+        self.btn_fs.setIcon(theme.icon("minimize" if self._fs else "maximize",
+                                       c("textSecondary"), 14))
+        self.brand_icon.setPixmap(theme.icon_pixmap("camera", c("textSecondary"), 16))
+        self.cam_icon.setPixmap(theme.icon_pixmap("camera", c("textSecondary"), 14))
+        for ico, name, color_key in self._metric_icons:
+            ico.setPixmap(theme.icon_pixmap(name, c(color_key), 20))
+        self.gs_icon.setPixmap(theme.icon_pixmap("map-pin", c("textSecondary"), 14))
+        self.lc_icon.setPixmap(theme.icon_pixmap("route", c("textSecondary"), 14))
+        self.si_icon.setPixmap(theme.icon_pixmap("video", c("textSecondary"), 14))
+        self.side_tabs.setTabIcon(0, theme.icon("layout-grid", c("textSecondary"), 14))
+        self.side_tabs.setTabIcon(1, theme.icon("table-2", c("textSecondary"), 14))
+
+    def _set_status(self, text, state):
+        lbl = self.status_labels['status']
+        lbl.setProperty("state", state)
+        lbl.setText(text)
+        lbl.style().unpolish(lbl)
+        lbl.style().polish(lbl)
+
+    def toggle_theme(self):
+        theme.apply_theme(self, "light" if theme.current() == "dark" else "dark")
+        self._apply_icons()
+
+    def toggle_fullscreen(self):
+        self._fs = not self._fs
+        for w in [self.top_bar, self.metric_band, self.side_tabs, self.status_bar]:
+            w.setVisible(not self._fs)
+        self._apply_icons()
 
     # ── STREAM INIT ────────────────────────────────────────
     def init_stream(self):
         if os.path.exists(LOG_FILE): os.remove(LOG_FILE)
-        write_log("=== TrafficSight v2.0 START ===")
+        write_log("=== TrafficSight v3.0 START ===")
         load_lines_config()
         self.stream_fps = detect_stream_fps(CURRENT_STREAM_URL)
 
         cam_name = next((n for n,u in STREAM_URLS.items() if u==CURRENT_STREAM_URL), "Unknown")
         self.streamer = StableStreamer(CURRENT_STREAM_URL, WIDTH, HEIGHT, self.stream_fps).start()
 
-        model_file = "/home/reynboo/YOLO26/ModelTest/best_traffic_model.pt"
+        model_file = "exp.pt"
         self.detection_thread = DetectionThread(model_file, cam_name)
         self.detection_thread.speed_estimator.fps = self.stream_fps
         self.detection_thread.start()
 
         self.status_bar.showMessage("Menghubungkan ke stream...")
+        self._set_status("● Menghubungkan", "warmup")
         self.warmup_timer = QTimer()
         self.warmup_timer.timeout.connect(self._check_warmup)
         self.warmup_timer.start(200)
         self.target_fill = min(15, self.streamer.buffer_size)
+        self.lbl_camera.setText(f"{cam_name}\n{self.stream_fps:.1f} FPS terdeteksi")
 
     def _check_warmup(self):
         q = self.streamer.queue_size()
         self.status_labels['buffer'].setText(str(q))
         self.status_labels['delay'].setText(f"{q/self.stream_fps:.1f}s")
-        self.status_labels['status'].setText("Warming up...")
         if q >= self.target_fill:
             self.warmup_timer.stop()
             self._start_video()
@@ -989,9 +1053,8 @@ class TrafficSightWindow(QMainWindow):
         self.video_thread.frame_ready.connect(self.update_frame)
         self.video_thread.stats_ready.connect(self.update_stats)
         self.video_thread.start()
-        self.status_labels['status'].setText("● LIVE")
-        self.status_labels['status'].setStyleSheet("color:#10b981;font-size:16px;font-weight:bold;")
-        self.status_bar.showMessage(f"Stream aktif — TrafficSight v2.0 | DB: {DB_FILE}")
+        self._set_status("● Live", "live")
+        self.status_bar.showMessage(f"Stream aktif — TrafficSight v3.0 | DB: {DB_FILE}")
 
     # ── FRAME UPDATE ───────────────────────────────────────
     def update_frame(self, frame):
@@ -1019,28 +1082,27 @@ class TrafficSightWindow(QMainWindow):
                     self.lbl_overspeed.setText(str(self.overspeed_cnt))
 
             is_over = speed > OVERSPEED_KMH
-            color   = QColor("#ff4757") if is_over else QColor("#e2e8f0")
-            status  = "⚠️ OVERSPEED" if is_over else "✅ Normal"
-            cols    = [f"#{obj_id}", name.upper(), f"{speed:.1f}", direction, status]
+            fg      = theme.t("danger") if is_over else theme.t("textSecondary")
+            status  = "Overspeed" if is_over else "Normal"
+            cols    = [f"#{obj_id}", name.upper(), f"{speed:.1f} km/h", direction, status]
             for j, text in enumerate(cols):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                item.setForeground(color)
+                item.setForeground(QColor(fg))
                 self.log_table.setItem(i, j, item)
 
     def _update_line_counter_label(self):
         if not hasattr(self, 'detection_thread'): return
         summary = self.detection_thread.get_line_summary()
         self.lbl_crossings.setText(str(summary.get('unique_total', 0)))
-        
+
         detail_lines = []
         for arm in ["Utara", "Selatan", "Barat", "Timur"]:
-            counts = summary.get('per_arm', {}).get(arm, {})
-            m = counts.get('masuk', 0); k = counts.get('keluar', 0)
-            if m > 0 or k > 0:
-                detail_lines.append(f"{arm} → in:{m} out:{k}")
-            
-        detail = "\n".join(detail_lines) if detail_lines else "Belum ada"
+            total = summary.get('per_arm', {}).get(arm, 0)
+            if total > 0:
+                detail_lines.append(f"{arm}: {total}")
+
+        detail = "\n".join(detail_lines) if detail_lines else "Belum ada kendaraan melintas"
         self.lbl_line_detail.setText(detail)
 
     def update_stats(self, stats):
@@ -1052,32 +1114,32 @@ class TrafficSightWindow(QMainWindow):
     def toggle_pause(self):
         if not hasattr(self, 'video_thread'): return
         paused = self.video_thread.pause()
-        self.btn_pause.setText("▶ Resume" if paused else "⏸ Pause")
-        self.status_labels['status'].setText("⏸ PAUSED" if paused else "● LIVE")
-        self.status_labels['status'].setStyleSheet(
-            "color:#f0883e;font-size:16px;font-weight:bold;" if paused
-            else "color:#3fb950;font-size:16px;font-weight:bold;")
+        self.btn_pause.setText("Resume" if paused else "Pause")
+        self._apply_icons()
+        self._set_status("● Ditunda" if paused else "● Live",
+                         "paused" if paused else "live")
 
     def open_edit_lines(self):
         global IS_EDITING_LINES
         IS_EDITING_LINES = not IS_EDITING_LINES
         if IS_EDITING_LINES:
-            self.btn_edit_lines.setText("💾 Simpan Garis")
-            self.btn_edit_lines.setStyleSheet("background:#10b981;") # Green active
-            self.status_bar.showMessage("EDIT MODE: Tarik (drag) lingkaran merah di video untuk mengubah garis.")
+            self.btn_edit_lines.setText("Simpan Garis")
+            self.btn_edit_lines.setProperty("active", True)
+            self.status_bar.showMessage("Mode edit: tarik titik abu-abu di video untuk mengubah garis.")
         else:
-            self.btn_edit_lines.setText("⚙️ Edit Garis")
-            self.btn_edit_lines.setStyleSheet("") # Reset to theme
-            self.status_bar.showMessage("Stream aktif — TrafficSight v2.0 | Edit Mode selesai.")
+            self.btn_edit_lines.setText("Edit Garis")
+            self.btn_edit_lines.setProperty("active", False)
+            self.status_bar.showMessage("Stream aktif — Mode edit selesai.")
             save_lines_config()
             write_log("Koordinat garis counting berhasil di-update dan disimpan.")
+        self.btn_edit_lines.style().unpolish(self.btn_edit_lines)
+        self.btn_edit_lines.style().polish(self.btn_edit_lines)
 
     def stop_stream(self):
         if hasattr(self, 'video_thread'):   self.video_thread.stop()
         if hasattr(self, 'detection_thread'): self.detection_thread.stop()
         self.streamer.stop()
-        self.status_labels['status'].setText("⏹ STOPPED")
-        self.status_labels['status'].setStyleSheet("color:#da3633;font-size:16px;font-weight:bold;")
+        self._set_status("● Berhenti", "stopped")
         self.btn_pause.setEnabled(False); self.btn_stop.setEnabled(False)
         self.status_bar.showMessage("Stream dihentikan.")
 
@@ -1088,7 +1150,7 @@ class TrafficSightWindow(QMainWindow):
         write_log(f"Pindah stream → {stream_name}")
         self.stop_stream()
         self.lbl_total.setText("0"); self.lbl_overspeed.setText("0")
-        self.lbl_crossings.setText("0"); self.lbl_line_detail.setText("Belum ada")
+        self.lbl_crossings.setText("0"); self.lbl_line_detail.setText("Belum ada kendaraan melintas")
         self.known_ids.clear(); self.overspeed_cnt = 0
         self.log_table.setRowCount(0)
         if hasattr(self,'video_thread'):     self.video_thread.wait()
@@ -1111,6 +1173,7 @@ class TrafficSightWindow(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setFont(QFont("Segoe UI", 10))
+    theme.load_pref()
     win = TrafficSightWindow()
     win.show()
     sys.exit(app.exec())
