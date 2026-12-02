@@ -52,3 +52,31 @@ def quad_area(points):
         x2, y2 = points[(i + 1) % n]
         s += x1 * y2 - x2 * y1
     return abs(s) / 2.0
+
+
+def free_bev_display_matrix(world_points, ppm_scale):
+    """Matriks skala+translasi 3x3 agar titik dunia (meter) masuk kanvas BEV [0..dst_w, 0..dst_h].
+
+    Mode 'bebas' memetakan piksel CCTV langsung ke meter relatif titik 1 (bisa negatif).
+    Untuk merender pratinjau warpPerspective yang benar, kalikan S @ M.
+    Mengembalikan (S_matrix_3x3, dst_w, dst_h).
+    """
+    xs = [p[0] for p in world_points]
+    ys = [p[1] for p in world_points]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+
+    dst_w = max(1, int(round((max_x - min_x) * ppm_scale)))
+    dst_h = max(1, int(round((max_y - min_y) * ppm_scale)))
+
+    # Orientasi gambar: Y ke bawah, sedangkan lat/Y dunia positif ke utara (atas).
+    # Balik sumbu Y agar utara di atas pada pratinjau Bird's-Eye View.
+    scale = float(ppm_scale)
+    tx = -min_x * scale
+    ty = max_y * scale
+    S = [
+        [scale, 0.0, tx],
+        [0.0, -scale, ty],
+        [0.0, 0.0, 1.0],
+    ]
+    return S, dst_w, dst_h
