@@ -1,0 +1,9 @@
+# TrafficSight v3.0 — dependencies
+# Jalankan: pip install -r requirements.txt
+# (ultralytics menarik torch/torchvision otomatis)
+
+PyQt6>=6.5.0
+numpy>=1.24.0
+opencv-python>=4.8.0
+filterpy>=1.4.5
+ultralytics>=8.0.0

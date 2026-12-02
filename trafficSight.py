@@ -1033,7 +1033,7 @@ class TrafficSightWindow(QMainWindow):
         cam_name = next((n for n,u in STREAM_URLS.items() if u==CURRENT_STREAM_URL), "Unknown")
         self.streamer = StableStreamer(CURRENT_STREAM_URL, WIDTH, HEIGHT, self.stream_fps).start()
 
-        model_file = "exp.pt"
+        model_file = "exp-2.pt"
         self.detection_thread = DetectionThread(model_file, cam_name)
         self.detection_thread.speed_estimator.fps = self.stream_fps
         self.detection_thread.start()
